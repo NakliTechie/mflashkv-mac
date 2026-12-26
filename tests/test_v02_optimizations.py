@@ -230,12 +230,16 @@ def test_rung1_4_5_tiny_qwen4_e2e(tmp: Path) -> dict:
         "ref_decode_ms_per_tok": round(ref_decode_ms, 2),
     }
 
-    for label, page_bytes in [("bf16_8k", PAGE_BYTES * 2), ("scaled_fp8_4k", PAGE_BYTES)]:
+    for label, page_bytes, cap_pages in [
+        ("bf16_8k_in_lru", PAGE_BYTES * 2, 128),
+        ("scaled_fp8_4k_in_lru", PAGE_BYTES, 128),
+        ("scaled_fp8_4k_evicting", PAGE_BYTES, 32),
+    ]:
         eng = MFlashIOEngine(
             kv_store_path=tmp / f"tiny_{label}.kv",
             num_kv_layers=2,
             page_bytes=page_bytes,
-            cache_capacity_pages=128,
+            cache_capacity_pages=cap_pages,
             io_threads=4,
         )
         try:
@@ -267,8 +271,9 @@ def test_rung1_4_5_tiny_qwen4_e2e(tmp: Path) -> dict:
             decode_ms = (time.perf_counter() - t0) * 1000.0 / (n_gen - 1)
 
             matches = sum(a == b for a, b in zip(toks, ref_tokens))
-            assert prefill_prefetches > 0, "Rung 4 failed: no L-3 prefetches during S>1 prefill!"
-            if label == "bf16_8k":
+            if "evicting" in label:
+                assert prefill_prefetches > 0, "Rung 4 failed: no L-3 prefetches during evicting prefill!"
+            if "bf16" in label:
                 assert matches == n_gen, f"BF16 token mismatch: {toks} vs {ref_tokens}"
                 assert first_diff < 1e-2, f"BF16 logit diff too high: {first_diff}"
             else:

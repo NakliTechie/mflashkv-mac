@@ -138,6 +138,9 @@ def _load_library(lib_path: Path | None = None) -> ctypes.CDLL:
     lib.mflashkv_get_stats.argtypes = [vp, ctypes.POINTER(_MFlashKVStats)]
     lib.mflashkv_get_stats.restype = None
 
+    lib.mflashkv_eviction_count.argtypes = [vp]
+    lib.mflashkv_eviction_count.restype = u64
+
     return lib
 
 
@@ -336,6 +339,14 @@ class MFlashIOEngine:
             priority,
         )
         return int(ticket)
+
+    @property
+    def handle_ptr(self) -> int:
+        return int(self._handle)
+
+    @property
+    def has_evictions(self) -> bool:
+        return bool(self._lib.mflashkv_eviction_count(self._handle) > 0)
 
     def stats(self) -> MFlashStats:
         st = _MFlashKVStats()

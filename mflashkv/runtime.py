@@ -19,6 +19,13 @@ from mflashkv.kv_cache import LookaheadController, SSDPagedKVCache, TOKENS_PER_P
 from mflashkv.ple_ssd import SSDNGramEmbedding
 from mflashkv.safetensors_index import SafetensorsShardIndex
 
+try:
+    from mflashkv import _cpp_ops as _CPP_OPS
+except ImportError:
+    _CPP_OPS = None
+
+_EMPTY_TAIL = mx.zeros((0, 2, 256), dtype=mx.bfloat16)
+
 
 def load_mflashkv_model(
     model_dir: str | Path,
@@ -260,6 +267,33 @@ class MFlashKVSession:
             k_all, v_all = ssd_kv.gather_all_dense()
             out = scaled_dot_product_attention(
                 q, k_all, v_all, cache=None, scale=attn.scale, mask=mask
+            )
+        elif S == 1 and _CPP_OPS is not None:
+            # Zero-sync C++ MLX primitive fast path: NO mx.eval(tok, valid), NO NumPy, NO mx.take on pages!
+            tok, valid = selection
+            self.lookahead.wait_and_release(layer_idx, None)
+            k_sel, v_sel = _CPP_OPS.gather_decode_kv(
+                self.engine.handle_ptr,
+                ssd_kv.layer_slot,
+                tok,
+                valid,
+                ssd_kv.n_complete_pages,
+                ssd_kv.use_bf16_pages,
+                int(ssd_kv._page_scales.ctypes.data),
+            )
+            # Blend 0..3 in-RAM tail tokens directly on GPU (zero CPU<->GPU sync on tail!)
+            if ssd_kv._tail_k is not None and ssd_kv._tail_v is not None:
+                comp_lim = ssd_kv.n_complete_pages * TOKENS_PER_PAGE
+                t_idx = tok[0, 0]  # [M]
+                is_tail = (t_idx >= comp_lim) & valid[0, 0]  # [M]
+                tail_pos = mx.clip(t_idx - comp_lim, 0, ssd_kv.n_tail - 1)
+                k_tail = mx.take(ssd_kv._tail_k.transpose(1, 0, 2), tail_pos, axis=1)[None]
+                v_tail = mx.take(ssd_kv._tail_v.transpose(1, 0, 2), tail_pos, axis=1)[None]
+                m_tail = is_tail[None, None, :, None]
+                k_sel = mx.where(m_tail, k_tail, k_sel)
+                v_sel = mx.where(m_tail, v_tail, v_sel)
+            out = mx.fast.scaled_dot_product_attention(
+                q, k_sel, v_sel, scale=attn.scale, mask=valid[:, None]
             )
         else:
             tok, valid = selection  # [1, S, (k+1)*4]

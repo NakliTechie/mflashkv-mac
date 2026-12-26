@@ -647,4 +647,8 @@ void mflashkv_get_stats(MFlashKVEngine* eng, MFlashKVStats* out_stats) {
     }
 }
 
+uint64_t mflashkv_eviction_count(MFlashKVEngine* eng) {
+    return eng ? eng->kv_evictions.load(std::memory_order_relaxed) : 0;
+}
+
 } // extern "C"

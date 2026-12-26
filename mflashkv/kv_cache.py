@@ -336,6 +336,13 @@ class LookaheadController:
         if n_blocks == 0:
             return
 
+        # Eviction-gated L-3 prefetch: if zero pages have been evicted from the RAM LRU pool,
+        # 100% of KV pages are guaranteed resident in RAM, so skip L-3 to avoid redundant GPU syncs.
+        if not self.engine.has_evictions and (
+            n_complete_pages * self.engine.num_kv_layers <= self.engine.cache_capacity_pages
+        ):
+            return
+
         S = int(h.shape[1])
         # NativeQuery("residual"): mix hyper-connection streams using target layer's mixer
         x_early, _ = target_layer.attn_hyper_connection(h)

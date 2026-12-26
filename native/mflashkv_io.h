@@ -134,6 +134,7 @@ uint64_t mflashkv_read_file_async(
 );
 
 void mflashkv_get_stats(MFlashKVEngine* eng, MFlashKVStats* out_stats);
+uint64_t mflashkv_eviction_count(MFlashKVEngine* eng);
 
 #ifdef __cplusplus
 }
