@@ -31,6 +31,7 @@ from mflashkv.kv_cache import (
     unpack_kv_pages_fp8_scaled,
 )
 from mflashkv.runtime import MFlashKVSession, load_mflashkv_model
+from mflashkv.speculative import NgramDraftProposer, SpeculativeDecoder
 
 
 def test_rung2_scaled_fp8_outliers() -> dict:
@@ -288,6 +289,65 @@ def test_rung1_4_5_tiny_qwen4_e2e(tmp: Path) -> dict:
         finally:
             eng.close()
 
+    # Rung 6: Verify lossless K=4 speculative verification under BOTH adversarial (0% accept)
+    # and high-acceptance (oracle K=4) drafts against ref_tokens.
+    rung6: dict[str, dict] = {}
+    for scenario in ["adversarial_rollback", "oracle_k4_accept"]:
+        eng = MFlashIOEngine(
+            kv_store_path=tmp / f"tiny_r6_{scenario}.kv",
+            num_kv_layers=2,
+            page_bytes=PAGE_BYTES * 2,
+            cache_capacity_pages=128,
+            io_threads=4,
+        )
+        try:
+            m_model, shard_idx, _ = load_mflashkv_model(
+                model_dir,
+                engine=eng,
+                offload_ple=True,
+                offload_experts=True,
+                experts_per_layer_cache=16,
+            )
+            sess = MFlashKVSession(m_model, eng, wired_cap_mb=0, enable_lookahead=True)
+            for s0 in range(0, prompt_ids.shape[1], 64):
+                logits = sess.step(mx.array(prompt_ids[:, s0 : s0 + 64]))
+                mx.eval(logits)
+            first_tok = int(mx.argmax(logits[:, -1, :], axis=-1).item())
+
+            dec = SpeculativeDecoder(sess, draft_k=4, proposer=NgramDraftProposer())
+            if scenario == "adversarial_rollback":
+                # Propose deliberately wrong tokens to stress-test rollback + SSM state restore
+                def _draft(gen: list[int], k: int) -> list[int]:
+                    return [(gen[-1] + 1 + j) % 1024 for j in range(k)]
+            else:
+                # Oracle K=4 drafts (simulates 100% prompt-lookup / MTP hit rate)
+                def _draft(gen: list[int], k: int) -> list[int]:
+                    pos = len(gen)
+                    return ref_tokens[pos : pos + k]
+
+            t0 = time.perf_counter()
+            spec_toks = dec.generate(
+                first_token=first_tok,
+                max_new_tokens=n_gen,
+                prompt_tokens=prompt_ids[0].tolist(),
+                draft_fn=_draft,
+            )
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            matches = sum(a == b for a, b in zip(spec_toks, ref_tokens))
+            assert matches == n_gen, f"Rung 6 {scenario} mismatch: {spec_toks} vs {ref_tokens}"
+            rung6[scenario] = {
+                "token_matches": f"{matches}/{n_gen}",
+                "verify_steps": dec.stats.verify_steps,
+                "acceptance_rate": round(dec.stats.acceptance_rate, 3),
+                "tokens_per_step": round(dec.stats.tokens_per_step, 2),
+                "rollbacks": dec.stats.rollbacks,
+                "ms_per_tok": round(elapsed_ms / max(n_gen - 1, 1), 2),
+            }
+            shard_idx.close()
+        finally:
+            eng.close()
+
+    results["rung6_speculative_k4"] = rung6
     return results
 
 

@@ -182,6 +182,29 @@ class SSDPagedKVCache:
 
         self.offset += int(k.shape[2])
 
+    def truncate(self, new_offset: int) -> None:
+        """Roll back KV cache to an earlier token offset (used on speculative rejection)."""
+        if new_offset < 0 or new_offset > self.offset:
+            raise ValueError(f"Invalid truncate offset {new_offset} (current={self.offset})")
+        if new_offset == self.offset:
+            return
+        new_complete = new_offset // TOKENS_PER_PAGE
+        new_rem = new_offset % TOKENS_PER_PAGE
+        if new_rem == 0:
+            self._tail_k = None
+            self._tail_v = None
+        elif new_complete == self.n_complete_pages and self._tail_k is not None:
+            self._tail_k = mx.contiguous(self._tail_k[:new_rem])
+            self._tail_v = mx.contiguous(self._tail_v[:new_rem])
+        else:
+            # New tail lives inside a page that was already flushed to SSD/LRU
+            pid = np.array([new_complete], dtype=np.uint32)
+            k_p, v_p = self._gather_pages_chunked(pid)
+            self._tail_k = mx.contiguous(k_p[0, :, :new_rem, :].transpose(1, 0, 2))
+            self._tail_v = mx.contiguous(v_p[0, :, :new_rem, :].transpose(1, 0, 2))
+        self.n_complete_pages = new_complete
+        self.offset = new_offset
+
     def _gather_pages_chunked(self, pids: np.ndarray) -> tuple[mx.array, mx.array]:
         """Gather complete page IDs via single-call C++ gather_copy_sync."""
         chunk = max(1, self.engine.cache_capacity_pages)
