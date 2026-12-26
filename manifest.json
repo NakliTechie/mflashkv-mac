@@ -1,0 +1,55 @@
+{
+  "schema_version": "1.0",
+  "tool": "mflashkv",
+  "description": "Apple Silicon (Metal) MFlashKV runtime with unified SSD streaming for cold KV pages, PLE n-gram tables, and MoE routed experts.",
+  "verdicts": [
+    { "code": "OK", "exit_code": 0, "meaning": "Command or check succeeded." },
+    { "code": "PARITY_FAIL", "exit_code": 10, "meaning": "Numeric or greedy-token divergence exceeded parity threshold." },
+    { "code": "OOM_CAP_BREACH", "exit_code": 11, "meaning": "Peak GPU memory exceeded configured wired cap." },
+    { "code": "IO_STALL", "exit_code": 12, "meaning": "SSD prefetch P99 exceeded 3-layer GDN compute window." },
+    { "code": "MODEL_MISSING", "exit_code": 13, "meaning": "Required model weight or indexer file missing or checksum mismatch." },
+    { "code": "INDETERMINATE", "exit_code": 14, "meaning": "Evaluator could not complete cleanly; fail-closed." }
+  ],
+  "commands": [
+    {
+      "name": "status",
+      "cli": "mflashkv status [--model-dir <path>] --json",
+      "purpose": "Single perception act: hardware budget, dylib status, model/indexer presence, and active I/O backend.",
+      "delegable": true,
+      "idempotent": true,
+      "status": "implemented"
+    },
+    {
+      "name": "bench-ssd",
+      "cli": "mflashkv bench-ssd [--expert-kb <N>] [--kv-pages <N>] --json",
+      "purpose": "Run mixed-load SSD contention microbenchmark (pread F_NOCACHE vs. MTLIOCommandQueue) in a single capped temp dir.",
+      "delegable": true,
+      "idempotent": true,
+      "status": "implemented"
+    },
+    {
+      "name": "verify-parity",
+      "cli": "mflashkv verify-parity [--model <path>] [--index <path>] [--wired-cap-mb 11264] [--page-bytes 8192] --json",
+      "purpose": "Run fail-closed sparse-context parity check against unmodified in-memory KVCache.",
+      "delegable": true,
+      "idempotent": true,
+      "status": "implemented"
+    },
+    {
+      "name": "benchmark",
+      "cli": "mflashkv benchmark --split <dev|lockbox> [--model <path>] [--index <path>] --json",
+      "purpose": "Run locked dev or lockbox throughput, latency, peak-RAM, and needle retrieval benchmark.",
+      "delegable": true,
+      "idempotent": true,
+      "status": "implemented"
+    },
+    {
+      "name": "delete-model-weights",
+      "cli": null,
+      "purpose": "Delete downloaded multi-GB weights from disk.",
+      "delegable": false,
+      "actor": "person-only",
+      "reason": "Destructive storage action outside session temporary directories."
+    }
+  ]
+}

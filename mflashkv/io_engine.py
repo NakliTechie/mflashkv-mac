@@ -1,0 +1,327 @@
+"""ctypes bindings for libmflashkv_io.dylib (L0/L1/L2 native Metal/APFS engine)."""
+
+from __future__ import annotations
+
+import ctypes
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+
+
+class _MFlashKVConfig(ctypes.Structure):
+    _fields_ = [
+        ("kv_store_path", ctypes.c_char_p),
+        ("num_kv_layers", ctypes.c_uint32),
+        ("page_bytes", ctypes.c_uint32),
+        ("cache_capacity_pages", ctypes.c_uint32),
+        ("io_threads", ctypes.c_uint32),
+        ("use_metal_shared", ctypes.c_uint32),
+    ]
+
+
+class BlockIndexEntry(ctypes.Structure):
+    """Exact 128-byte in-RAM block index entry per (layer_slot, page_id)."""
+
+    _fields_ = [
+        ("page_id", ctypes.c_uint32),
+        ("token_start", ctypes.c_uint32),
+        ("valid_tokens", ctypes.c_uint16),
+        ("flags", ctypes.c_uint16),
+        ("kv_scale", ctypes.c_float),
+        ("summary", ctypes.c_uint8 * 112),
+    ]
+
+
+assert ctypes.sizeof(BlockIndexEntry) == 128
+
+
+class _MFlashKVStats(ctypes.Structure):
+    _fields_ = [
+        ("kv_hits", ctypes.c_uint64),
+        ("kv_misses", ctypes.c_uint64),
+        ("kv_evictions", ctypes.c_uint64),
+        ("kv_writes", ctypes.c_uint64),
+        ("kv_bytes_read", ctypes.c_uint64),
+        ("kv_bytes_written", ctypes.c_uint64),
+        ("expert_bytes_read", ctypes.c_uint64),
+        ("ple_bytes_read", ctypes.c_uint64),
+        ("total_wait_us", ctypes.c_uint64),
+        ("cache_used_pages", ctypes.c_uint32),
+        ("cache_capacity_pages", ctypes.c_uint32),
+    ]
+
+
+@dataclass(frozen=True)
+class MFlashStats:
+    kv_hits: int
+    kv_misses: int
+    kv_evictions: int
+    kv_writes: int
+    kv_bytes_read: int
+    kv_bytes_written: int
+    expert_bytes_read: int
+    ple_bytes_read: int
+    total_wait_us: int
+    cache_used_pages: int
+    cache_capacity_pages: int
+
+
+def _default_lib_path() -> Path:
+    return Path(__file__).resolve().parent.parent / "build" / "libmflashkv_io.dylib"
+
+
+def _load_library(lib_path: Path | None = None) -> ctypes.CDLL:
+    path = lib_path or _default_lib_path()
+    if not path.exists():
+        raise FileNotFoundError(
+            f"Native library missing at {path}. Build it with: "
+            "clang++ -std=c++20 -O2 -shared -fPIC -fobjc-arc "
+            "-framework Foundation -framework Metal "
+            "native/mflashkv_io.mm -o build/libmflashkv_io.dylib"
+        )
+    lib = ctypes.CDLL(str(path))
+    vp = ctypes.c_void_p
+    u32 = ctypes.c_uint32
+    u64 = ctypes.c_uint64
+    i32p = ctypes.POINTER(ctypes.c_int32)
+    u32p = ctypes.POINTER(ctypes.c_uint32)
+    u64p = ctypes.POINTER(ctypes.c_uint64)
+
+    lib.mflashkv_create.argtypes = [ctypes.POINTER(_MFlashKVConfig)]
+    lib.mflashkv_create.restype = vp
+
+    lib.mflashkv_destroy.argtypes = [vp]
+    lib.mflashkv_destroy.restype = None
+
+    lib.mflashkv_cache_pool_ptr.argtypes = [vp]
+    lib.mflashkv_cache_pool_ptr.restype = vp
+
+    lib.mflashkv_cache_pool_bytes.argtypes = [vp]
+    lib.mflashkv_cache_pool_bytes.restype = ctypes.c_size_t
+
+    lib.mflashkv_put_pages.argtypes = [vp, u32, u32p, vp, u32, i32p]
+    lib.mflashkv_put_pages.restype = ctypes.c_int
+
+    lib.mflashkv_set_block_index.argtypes = [vp, u32, u32, ctypes.POINTER(BlockIndexEntry)]
+    lib.mflashkv_set_block_index.restype = ctypes.c_int
+
+    lib.mflashkv_get_block_index.argtypes = [vp, u32, u32, ctypes.POINTER(BlockIndexEntry)]
+    lib.mflashkv_get_block_index.restype = ctypes.c_int
+
+    lib.mflashkv_prefetch_kv_async.argtypes = [vp, u32, u32p, u32, i32p]
+    lib.mflashkv_prefetch_kv_async.restype = u64
+
+    lib.mflashkv_wait.argtypes = [vp, u64]
+    lib.mflashkv_wait.restype = ctypes.c_int
+
+    lib.mflashkv_unpin_slots.argtypes = [vp, i32p, u32]
+    lib.mflashkv_unpin_slots.restype = None
+
+    lib.mflashkv_gather_kv_sync.argtypes = [vp, u32, u32p, u32, i32p]
+    lib.mflashkv_gather_kv_sync.restype = ctypes.c_int
+
+    lib.mflashkv_read_file_async.argtypes = [
+        vp,
+        ctypes.c_int,
+        u64p,
+        u64p,
+        ctypes.POINTER(vp),
+        u32,
+        ctypes.c_int,
+    ]
+    lib.mflashkv_read_file_async.restype = u64
+
+    lib.mflashkv_get_stats.argtypes = [vp, ctypes.POINTER(_MFlashKVStats)]
+    lib.mflashkv_get_stats.restype = None
+
+    return lib
+
+
+class MFlashIOEngine:
+    """Managed wrapper over libmflashkv_io.dylib with zero-copy cache pool view."""
+
+    def __init__(
+        self,
+        kv_store_path: str | Path,
+        num_kv_layers: int = 10,
+        page_bytes: int = 4096,
+        cache_capacity_pages: int = 16384,
+        io_threads: int = 8,
+        use_metal_shared: bool = True,
+        lib_path: Path | None = None,
+    ) -> None:
+        self._lib = _load_library(lib_path)
+        self.kv_store_path = Path(kv_store_path)
+        self.num_kv_layers = num_kv_layers
+        self.page_bytes = page_bytes
+        self.cache_capacity_pages = cache_capacity_pages
+
+        cfg = _MFlashKVConfig(
+            kv_store_path=str(self.kv_store_path).encode("utf-8"),
+            num_kv_layers=num_kv_layers,
+            page_bytes=page_bytes,
+            cache_capacity_pages=cache_capacity_pages,
+            io_threads=io_threads,
+            use_metal_shared=1 if use_metal_shared else 0,
+        )
+        self._handle = self._lib.mflashkv_create(ctypes.byref(cfg))
+        if not self._handle:
+            raise RuntimeError(f"mflashkv_create failed for {self.kv_store_path}")
+
+        ptr = self._lib.mflashkv_cache_pool_ptr(self._handle)
+        nbytes = self._lib.mflashkv_cache_pool_bytes(self._handle)
+        buf_type = ctypes.c_uint8 * nbytes
+        self._pool_raw = np.ctypeslib.as_array(buf_type.from_address(ptr))
+        self.pool_pages = self._pool_raw.reshape(cache_capacity_pages, page_bytes)
+
+    def close(self) -> None:
+        if getattr(self, "_handle", None):
+            self._lib.mflashkv_destroy(self._handle)
+            self._handle = None
+
+    def __enter__(self) -> "MFlashIOEngine":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        self.close()
+
+    def put_pages(
+        self, layer_slot: int, page_ids: np.ndarray, page_bytes_arr: np.ndarray
+    ) -> np.ndarray:
+        pids = np.ascontiguousarray(page_ids, dtype=np.uint32)
+        raw = np.ascontiguousarray(page_bytes_arr, dtype=np.uint8)
+        count = int(pids.size)
+        if raw.nbytes != count * self.page_bytes:
+            raise ValueError(
+                f"Expected {count * self.page_bytes} bytes for {count} pages, got {raw.nbytes}"
+            )
+        out_slots = np.empty(count, dtype=np.int32)
+        rc = self._lib.mflashkv_put_pages(
+            self._handle,
+            layer_slot,
+            pids.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)),
+            raw.ctypes.data_as(ctypes.c_void_p),
+            count,
+            out_slots.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+        )
+        if rc != 0:
+            raise OSError(f"mflashkv_put_pages failed with rc={rc}")
+        return out_slots
+
+    def set_block_index(self, layer_slot: int, page_id: int, entry: BlockIndexEntry) -> None:
+        rc = self._lib.mflashkv_set_block_index(
+            self._handle, layer_slot, page_id, ctypes.byref(entry)
+        )
+        if rc != 0:
+            raise RuntimeError(f"mflashkv_set_block_index failed rc={rc}")
+
+    def get_block_index(self, layer_slot: int, page_id: int) -> BlockIndexEntry:
+        entry = BlockIndexEntry()
+        rc = self._lib.mflashkv_get_block_index(
+            self._handle, layer_slot, page_id, ctypes.byref(entry)
+        )
+        if rc != 0:
+            raise KeyError(f"block index missing for layer={layer_slot}, page={page_id}")
+        return entry
+
+    def prefetch_kv_async(
+        self, layer_slot: int, page_ids: np.ndarray
+    ) -> tuple[int, np.ndarray]:
+        pids = np.ascontiguousarray(page_ids, dtype=np.uint32)
+        count = int(pids.size)
+        out_slots = np.empty(count, dtype=np.int32)
+        if count == 0:
+            return 0, out_slots
+        ticket = self._lib.mflashkv_prefetch_kv_async(
+            self._handle,
+            layer_slot,
+            pids.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)),
+            count,
+            out_slots.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+        )
+        return int(ticket), out_slots
+
+    def wait(self, ticket: int) -> None:
+        if ticket == 0:
+            return
+        rc = self._lib.mflashkv_wait(self._handle, ticket)
+        if rc != 0:
+            raise OSError(f"mflashkv_wait failed rc={rc} for ticket={ticket}")
+
+    def unpin_slots(self, slots: np.ndarray) -> None:
+        if slots.size == 0:
+            return
+        s = np.ascontiguousarray(slots, dtype=np.int32)
+        self._lib.mflashkv_unpin_slots(
+            self._handle,
+            s.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            int(s.size),
+        )
+
+    def gather_kv_sync(self, layer_slot: int, page_ids: np.ndarray) -> np.ndarray:
+        pids = np.ascontiguousarray(page_ids, dtype=np.uint32)
+        count = int(pids.size)
+        out_slots = np.empty(count, dtype=np.int32)
+        if count == 0:
+            return out_slots
+        rc = self._lib.mflashkv_gather_kv_sync(
+            self._handle,
+            layer_slot,
+            pids.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)),
+            count,
+            out_slots.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+        )
+        if rc != 0:
+            raise OSError(f"mflashkv_gather_kv_sync failed rc={rc}")
+        if np.any(out_slots < 0):
+            self.unpin_slots(out_slots[out_slots >= 0])
+            raise RuntimeError(
+                f"LRU cache capacity ({self.cache_capacity_pages}) exceeded by gather of {count} pages"
+            )
+        return out_slots
+
+    def read_file_async(
+        self,
+        fd: int,
+        offsets: np.ndarray,
+        sizes: np.ndarray,
+        dst_buffers: list[np.ndarray],
+        priority: int = 0,
+    ) -> int:
+        offs = np.ascontiguousarray(offsets, dtype=np.uint64)
+        szs = np.ascontiguousarray(sizes, dtype=np.uint64)
+        count = len(dst_buffers)
+        ptr_arr = (ctypes.c_void_p * count)(
+            *(buf.ctypes.data for buf in dst_buffers)
+        )
+        ticket = self._lib.mflashkv_read_file_async(
+            self._handle,
+            fd,
+            offs.ctypes.data_as(ctypes.POINTER(ctypes.c_uint64)),
+            szs.ctypes.data_as(ctypes.POINTER(ctypes.c_uint64)),
+            ptr_arr,
+            count,
+            priority,
+        )
+        return int(ticket)
+
+    def stats(self) -> MFlashStats:
+        st = _MFlashKVStats()
+        self._lib.mflashkv_get_stats(self._handle, ctypes.byref(st))
+        return MFlashStats(
+            kv_hits=st.kv_hits,
+            kv_misses=st.kv_misses,
+            kv_evictions=st.kv_evictions,
+            kv_writes=st.kv_writes,
+            kv_bytes_read=st.kv_bytes_read,
+            kv_bytes_written=st.kv_bytes_written,
+            expert_bytes_read=st.expert_bytes_read,
+            ple_bytes_read=st.ple_bytes_read,
+            total_wait_us=st.total_wait_us,
+            cache_used_pages=st.cache_used_pages,
+            cache_capacity_pages=st.cache_capacity_pages,
+        )

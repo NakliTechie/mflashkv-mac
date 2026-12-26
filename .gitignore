@@ -1,0 +1,35 @@
+# OS and editor junk
+.DS_Store
+*.swp
+*.swo
+.vscode/
+.idea/
+
+# Plans symlink (tracked in ~/Code/plans, never in this repo)
+/plan
+
+# Build outputs and caches
+build/
+dist/
+target/
+.build/
+*.egg-info/
+__pycache__/
+*.pyc
+.pytest_cache/
+node_modules/
+
+# Model weights, caches, and heavy artifacts
+*.gguf
+*.safetensors
+*.bin
+*.pt
+*.pth
+*.mlx
+*.npz
+*.zip
+*.tar.gz
+*.trace
+*.prof
+.artifacts/
+tmp/
