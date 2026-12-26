@@ -27,7 +27,9 @@ from mflashkv.kv_cache import (
     SSDPagedKVCache,
     TOKENS_PER_PAGE,
     pack_kv_pages_fp8,
+    pack_kv_pages_fp8_scaled,
     unpack_kv_pages_fp8,
+    unpack_kv_pages_fp8_scaled,
 )
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -145,9 +147,12 @@ def test_ssd_paged_kv_cache_parity(tmp_dir: Path) -> dict:
         mx.eval(k_got, v_got)
         assert k_got.shape == (1, N_KV_HEADS, 103, HEAD_DIM)
 
-        # Reference FP8 roundtrip for first 100 tokens, exact BF16 for 3 tail tokens
-        k_fp8_ref = mx.from_fp8(mx.to_fp8(k_ref_all[:, :, :100, :]), dtype=mx.bfloat16)
-        v_fp8_ref = mx.from_fp8(mx.to_fp8(v_ref_all[:, :, :100, :]), dtype=mx.bfloat16)
+        # Reference scaled FP8 roundtrip for first 100 tokens, exact BF16 for 3 tail tokens
+        raw_ref, scales_ref = pack_kv_pages_fp8_scaled(
+            k_ref_all[0, :, :100, :].transpose(1, 0, 2),
+            v_ref_all[0, :, :100, :].transpose(1, 0, 2),
+        )
+        k_fp8_ref, v_fp8_ref = unpack_kv_pages_fp8_scaled(raw_ref, scales_ref, dtype=mx.bfloat16)
         k_expected = mx.concatenate([k_fp8_ref, k_ref_all[:, :, 100:, :]], axis=2)
         v_expected = mx.concatenate([v_fp8_ref, v_ref_all[:, :, 100:, :]], axis=2)
 

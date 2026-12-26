@@ -111,6 +111,16 @@ int mflashkv_gather_kv_sync(
     int32_t* out_cache_slots
 );
 
+// Synchronous gather + copy into caller's contiguous buffer (count * page_bytes bytes),
+// then immediately unpin all slots in one C++ call.
+int mflashkv_gather_copy_sync(
+    MFlashKVEngine* eng,
+    uint32_t layer_slot,
+    const uint32_t* page_ids,
+    uint32_t count,
+    void* dst_pages
+);
+
 // High-priority async raw file read (used for PLE n-gram 4 KiB pages).
 // Normal-priority async raw file read (used for MoE routed experts, priority=0 normal, 1 high).
 uint64_t mflashkv_read_file_async(

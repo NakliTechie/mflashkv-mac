@@ -204,6 +204,14 @@ class MFlashKVSession:
             idx - 3: idx for idx in self.full_attn_layers if idx >= 3
         }
         self.caches = self._make_caches()
+        # Track SSD PLE embeddings for token-entry async prefetch (overlaps with embed + layer 0)
+        self._ple_entries = [
+            (idx, layer.ple.ple_embedding)
+            for idx, layer in enumerate(model.layers)
+            if layer.ple is not None and isinstance(layer.ple.ple_embedding, SSDNGramEmbedding)
+        ]
+        # Compiled static-shape elementwise gate*out helper for decode
+        self._gated_out = mx.compile(lambda o, g: o * mx.sigmoid(g))
 
     def _make_caches(self) -> list[Any]:
         caches: list[Any] = []
@@ -265,21 +273,22 @@ class MFlashKVSession:
             # Complete L-3 async prefetch (and record lookahead recall)
             self.lookahead.wait_and_release(layer_idx, complete_needed)
 
-            # Gather exact selected pages from LRU/SSD + tail
-            k_g, v_g, page_to_local = ssd_kv.gather_selected_pages(complete_needed)
-            n_local_pages = len(page_to_local)
+            # Gather exact selected pages via single-call C++ gather_copy_sync
+            k_g, v_g = ssd_kv.gather_selected_pages_sorted(complete_needed)
+            n_local_pages = int(complete_needed.size)
             tail_base = n_local_pages * TOKENS_PER_PAGE
 
-            # Vectorized O(1) remap: global token indices -> compact gathered indices
+            # O(K log K) vectorized remap via searchsorted (zero O(n_complete_pages) LUT alloc)
             remap = np.zeros(tok_np.shape, dtype=np.int32)
-            pages_arr = tok_np // TOKENS_PER_PAGE
+            pages_arr = (tok_np // TOKENS_PER_PAGE).astype(np.uint32, copy=False)
             rem_arr = tok_np % TOKENS_PER_PAGE
             if n_local_pages > 0:
-                lut = np.full(ssd_kv.n_complete_pages, -1, dtype=np.int32)
-                for pid, loc in page_to_local.items():
-                    lut[pid] = loc
                 complete_m = (pages_arr < ssd_kv.n_complete_pages) & valid_np
-                remap[complete_m] = lut[pages_arr[complete_m]] * TOKENS_PER_PAGE + rem_arr[complete_m]
+                if np.any(complete_m):
+                    loc_idx = np.searchsorted(complete_needed, pages_arr[complete_m])
+                    remap[complete_m] = (
+                        loc_idx.astype(np.int32) * TOKENS_PER_PAGE + rem_arr[complete_m]
+                    )
             tail_m = (pages_arr >= ssd_kv.n_complete_pages) & valid_np
             if np.any(tail_m):
                 remap[tail_m] = tail_base + (
@@ -297,10 +306,14 @@ class MFlashKVSession:
                 out = attn._sparse_attention(q, k_g, v_g, tok_local, valid)
 
         out = out.transpose(0, 2, 1, 3).reshape(B, S, -1)
-        return attn.o_proj(out * mx.sigmoid(gate))
+        return attn.o_proj(self._gated_out(out, gate))
 
     def step(self, ids: mx.array) -> mx.array:
         """Run one forward pass (prefill chunk or single decode token) and return logits."""
+        # Overlap 16-head PLE NVMe pread with embed_tokens + layer 0 compute
+        for ple_idx, ple_emb in self._ple_entries:
+            ple_emb.prefetch(ids, self.caches[ple_idx])
+
         inner = self.model.model
         h = inner.embed_tokens(ids)
 

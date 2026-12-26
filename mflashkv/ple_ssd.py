@@ -2,6 +2,11 @@
 
 Reads all 16 hashed n-gram heads in ONE parallel high-priority async pread batch
 via MFlashIOEngine, saving ~11.5 GB of RAM on Qwen4-35B-A3B with bit-exact parity.
+
+v0.2 optimizations:
+- Token-entry async prefetch (`prefetch(ids, cache)`) overlapped with embed + layer 0.
+- Zero-allocation single-batch `S == 1` decode path: reads all 16 heads into one
+  contiguous pre-allocated buffer and runs ONE batched `mx.dequantize` call.
 """
 
 from __future__ import annotations
@@ -54,61 +59,31 @@ class SSDNGramEmbedding(nn.Module):
             b_info = shard_index.get(b_key) if shard_index.has(b_key) else None
             self.head_infos.append((w_info, s_info, b_info))
 
-    def _read_all_heads_batched(self, rows_np: np.ndarray, B: int, S: int) -> mx.array:
-        """Issue ONE parallel high-priority async pread batch across all 16 n-gram heads."""
-        H = self.ngram_heads
-        reads_by_fd: dict[int, tuple[list[int], list[int], list[np.ndarray]]] = {}
-        head_plan: list[tuple[int, np.ndarray, list[np.ndarray], list[np.ndarray] | None, list[np.ndarray] | None]] = []
+        # Check if all heads share identical row layout for zero-alloc batched S == 1 decode
+        w0, s0, b0 = self.head_infos[0]
+        self._uniform_heads = all(
+            wi.row_bytes == w0.row_bytes
+            and wi.dtype == w0.dtype
+            and wi.shape[1:] == w0.shape[1:]
+            and (si is None) == (s0 is None)
+            and (si is None or (si.row_bytes == s0.row_bytes and si.dtype == s0.dtype and si.shape[1:] == s0.shape[1:]))
+            and (bi is None) == (b0 is None)
+            and (bi is None or (bi.row_bytes == b0.row_bytes and bi.dtype == b0.dtype and bi.shape[1:] == b0.shape[1:]))
+            for wi, si, bi in self.head_infos
+        )
+        if self._uniform_heads:
+            H = self.ngram_heads
+            self._s1_w_buf = np.empty((H, w0.row_bytes), dtype=np.uint8)
+            self._s1_s_buf = np.empty((H, s0.row_bytes), dtype=np.uint8) if s0 is not None else None
+            self._s1_b_buf = np.empty((H, b0.row_bytes), dtype=np.uint8) if b0 is not None else None
+        else:
+            self._s1_w_buf = None
+            self._s1_s_buf = None
+            self._s1_b_buf = None
 
-        def _queue(info: TensorSliceInfo, unique_rows: np.ndarray) -> list[np.ndarray]:
-            rb = info.row_bytes
-            bufs: list[np.ndarray] = []
-            offs, szs, dsts = reads_by_fd.setdefault(info.fd, ([], [], []))
-            for r in unique_rows.tolist():
-                buf = np.empty(rb, dtype=np.uint8)
-                bufs.append(buf)
-                offs.append(info.data_offset + r * rb)
-                szs.append(rb)
-                dsts.append(buf)
-            return bufs
+        self._pending: dict[str, Any] | None = None
 
-        for h in range(H):
-            w_info, s_info, b_info = self.head_infos[h]
-            unique_rows, inverse = np.unique(rows_np[:, h], return_inverse=True)
-            w_bufs = _queue(w_info, unique_rows)
-            s_bufs = _queue(s_info, unique_rows) if s_info is not None else None
-            b_bufs = _queue(b_info, unique_rows) if b_info is not None else None
-            head_plan.append((int(unique_rows.size), inverse, w_bufs, s_bufs, b_bufs))
-
-        # Submit all FDs in parallel, then wait once
-        tickets = [
-            self.engine.read_file_async(
-                fd,
-                np.array(offs, dtype=np.uint64),
-                np.array(szs, dtype=np.uint64),
-                dsts,
-                priority=1,  # High priority
-            )
-            for fd, (offs, szs, dsts) in reads_by_fd.items()
-        ]
-        for t in tickets:
-            self.engine.wait(t)
-
-        head_outs: list[mx.array] = []
-        for h, (n_uniq, inverse, w_bufs, s_bufs, b_bufs) in enumerate(head_plan):
-            w_info, s_info, b_info = self.head_infos[h]
-            w_arr = raw_bytes_to_mlx(np.concatenate(w_bufs), w_info.dtype, (n_uniq, *w_info.shape[1:]))
-            if s_info is not None and b_info is not None and s_bufs is not None and b_bufs is not None:
-                s_arr = raw_bytes_to_mlx(np.concatenate(s_bufs), s_info.dtype, (n_uniq, *s_info.shape[1:]))
-                b_arr = raw_bytes_to_mlx(np.concatenate(b_bufs), b_info.dtype, (n_uniq, *b_info.shape[1:]))
-                deq = mx.dequantize(w_arr, s_arr, b_arr, group_size=self.group_size, bits=self.bits)
-            else:
-                deq = w_arr
-            gathered = mx.take(deq, mx.array(inverse, dtype=mx.int32), axis=0)
-            head_outs.append(gathered.reshape(B, S, -1))
-        return mx.concatenate(head_outs, axis=-1)
-
-    def __call__(self, ids: mx.array, cache: Any | None = None) -> mx.array:
+    def _compute_rows(self, ids: mx.array, cache: Any | None) -> tuple[np.ndarray, int, int]:
         from mlx_lm.models.qwen4_exp.layers import _keep_last
 
         n, eos = self.ngram_size, self.eos_token_id
@@ -132,4 +107,126 @@ class SSDNGramEmbedding(nn.Module):
 
         B, S, H = rows.shape
         rows_np = np.array(rows, dtype=np.int64).reshape(B * S, H)
-        return self._read_all_heads_batched(rows_np, B, S)
+        return rows_np, B, S
+
+    def _submit_reads(self, rows_np: np.ndarray, B: int, S: int) -> dict[str, Any]:
+        H = self.ngram_heads
+        reads_by_fd: dict[int, tuple[list[int], list[int], list[np.ndarray]]] = {}
+
+        # Fast path: single-token decode (B == 1, S == 1) with uniform head layout
+        if B == 1 and S == 1 and self._uniform_heads and self._s1_w_buf is not None:
+            r0 = rows_np[0].tolist()
+            for h in range(H):
+                row_idx = r0[h]
+                w_info, s_info, b_info = self.head_infos[h]
+                offs, szs, dsts = reads_by_fd.setdefault(w_info.fd, ([], [], []))
+                offs.append(w_info.data_offset + row_idx * w_info.row_bytes)
+                szs.append(w_info.row_bytes)
+                dsts.append(self._s1_w_buf[h])
+                if s_info is not None and self._s1_s_buf is not None:
+                    offs_s, szs_s, dsts_s = reads_by_fd.setdefault(s_info.fd, ([], [], []))
+                    offs_s.append(s_info.data_offset + row_idx * s_info.row_bytes)
+                    szs_s.append(s_info.row_bytes)
+                    dsts_s.append(self._s1_s_buf[h])
+                if b_info is not None and self._s1_b_buf is not None:
+                    offs_b, szs_b, dsts_b = reads_by_fd.setdefault(b_info.fd, ([], [], []))
+                    offs_b.append(b_info.data_offset + row_idx * b_info.row_bytes)
+                    szs_b.append(b_info.row_bytes)
+                    dsts_b.append(self._s1_b_buf[h])
+
+            tickets = [
+                self.engine.read_file_async(
+                    fd,
+                    np.array(offs, dtype=np.uint64),
+                    np.array(szs, dtype=np.uint64),
+                    dsts,
+                    priority=1,
+                )
+                for fd, (offs, szs, dsts) in reads_by_fd.items()
+            ]
+            return {"mode": "s1_fast", "tickets": tickets, "B": B, "S": S}
+
+        # General multi-token path (prefill chunks)
+        head_plan: list[tuple[int, np.ndarray, list[np.ndarray], list[np.ndarray] | None, list[np.ndarray] | None]] = []
+
+        def _queue(info: TensorSliceInfo, unique_rows: np.ndarray) -> list[np.ndarray]:
+            rb = info.row_bytes
+            bufs: list[np.ndarray] = []
+            offs, szs, dsts = reads_by_fd.setdefault(info.fd, ([], [], []))
+            for r in unique_rows.tolist():
+                buf = np.empty(rb, dtype=np.uint8)
+                bufs.append(buf)
+                offs.append(info.data_offset + r * rb)
+                szs.append(rb)
+                dsts.append(buf)
+            return bufs
+
+        for h in range(H):
+            w_info, s_info, b_info = self.head_infos[h]
+            unique_rows, inverse = np.unique(rows_np[:, h], return_inverse=True)
+            w_bufs = _queue(w_info, unique_rows)
+            s_bufs = _queue(s_info, unique_rows) if s_info is not None else None
+            b_bufs = _queue(b_info, unique_rows) if b_info is not None else None
+            head_plan.append((int(unique_rows.size), inverse, w_bufs, s_bufs, b_bufs))
+
+        tickets = [
+            self.engine.read_file_async(
+                fd,
+                np.array(offs, dtype=np.uint64),
+                np.array(szs, dtype=np.uint64),
+                dsts,
+                priority=1,
+            )
+            for fd, (offs, szs, dsts) in reads_by_fd.items()
+        ]
+        return {"mode": "general", "tickets": tickets, "B": B, "S": S, "head_plan": head_plan}
+
+    def _finish_reads(self, pending: dict[str, Any]) -> mx.array:
+        for t in pending["tickets"]:
+            self.engine.wait(t)
+
+        B = pending["B"]
+        S = pending["S"]
+        if pending["mode"] == "s1_fast":
+            H = self.ngram_heads
+            w0, s0, b0 = self.head_infos[0]
+            w_arr = raw_bytes_to_mlx(self._s1_w_buf.reshape(-1), w0.dtype, (H, *w0.shape[1:]))
+            if s0 is not None and b0 is not None and self._s1_s_buf is not None and self._s1_b_buf is not None:
+                s_arr = raw_bytes_to_mlx(self._s1_s_buf.reshape(-1), s0.dtype, (H, *s0.shape[1:]))
+                b_arr = raw_bytes_to_mlx(self._s1_b_buf.reshape(-1), b0.dtype, (H, *b0.shape[1:]))
+                deq = mx.dequantize(w_arr, s_arr, b_arr, group_size=self.group_size, bits=self.bits)
+            else:
+                deq = w_arr
+            return deq.reshape(1, 1, -1)
+
+        head_outs: list[mx.array] = []
+        for h, (n_uniq, inverse, w_bufs, s_bufs, b_bufs) in enumerate(pending["head_plan"]):
+            w_info, s_info, b_info = self.head_infos[h]
+            w_arr = raw_bytes_to_mlx(np.concatenate(w_bufs), w_info.dtype, (n_uniq, *w_info.shape[1:]))
+            if s_info is not None and b_info is not None and s_bufs is not None and b_bufs is not None:
+                s_arr = raw_bytes_to_mlx(np.concatenate(s_bufs), s_info.dtype, (n_uniq, *s_info.shape[1:]))
+                b_arr = raw_bytes_to_mlx(np.concatenate(b_bufs), b_info.dtype, (n_uniq, *b_info.shape[1:]))
+                deq = mx.dequantize(w_arr, s_arr, b_arr, group_size=self.group_size, bits=self.bits)
+            else:
+                deq = w_arr
+            gathered = mx.take(deq, mx.array(inverse, dtype=mx.int32), axis=0)
+            head_outs.append(gathered.reshape(B, S, -1))
+        return mx.concatenate(head_outs, axis=-1)
+
+    def prefetch(self, ids: mx.array, cache: Any | None = None) -> None:
+        """Issue async 16-head PLE pread at token entry (overlaps with embed + layer 0)."""
+        if self._pending is not None:
+            for t in self._pending["tickets"]:
+                self.engine.wait(t)
+            self._pending = None
+        rows_np, B, S = self._compute_rows(ids, cache)
+        self._pending = self._submit_reads(rows_np, B, S)
+
+    def __call__(self, ids: mx.array, cache: Any | None = None) -> mx.array:
+        if self._pending is not None:
+            pending = self._pending
+            self._pending = None
+            return self._finish_reads(pending)
+        rows_np, B, S = self._compute_rows(ids, cache)
+        pending = self._submit_reads(rows_np, B, S)
+        return self._finish_reads(pending)
