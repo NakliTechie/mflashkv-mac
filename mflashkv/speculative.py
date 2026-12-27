@@ -114,9 +114,12 @@ def _restore_caches(session: MFlashKVSession, snap: list[tuple[str, object]]) ->
             ssd_kv: SSDPagedKVCache = c[0]
             idx_cache: KVCache = c[1]
             ssd_kv.truncate(ssd_off)
-            drop = int(idx_cache.offset) - idx_off
-            if drop > 0:
-                idx_cache.trim(drop)
+            if hasattr(idx_cache, "truncate"):
+                idx_cache.truncate(idx_off)
+            else:
+                drop = int(idx_cache.offset) - idx_off
+                if drop > 0:
+                    idx_cache.trim(drop)
         elif kind == "arrays":
             state_copy, lengths_copy = data  # type: ignore[misc]
             if hasattr(c, "cache"):

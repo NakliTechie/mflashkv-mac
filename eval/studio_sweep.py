@@ -61,6 +61,7 @@ def run_mode(
     prefill_chunk: int = 1024,
     kv_cache_pages: int = 16384,
     page_bytes: int = 8192,
+    indexer_mode: str = "trained",
     on_case=None,
 ) -> dict:
     """Modes:
@@ -148,7 +149,11 @@ def run_mode(
                             del cache
                         else:
                             session = MFlashKVSession(
-                                model, eng, wired_cap_mb=0, enable_lookahead=True
+                                model,
+                                eng,
+                                wired_cap_mb=0,
+                                enable_lookahead=(indexer_mode == "trained"),
+                                indexer_mode=indexer_mode,
                             )
                             t_pre0 = time.perf_counter()
                             logits = None

@@ -17,6 +17,7 @@ from mflashkv.expert_ssd import LayerExpertStore, SSDSparseMoeBlock
 from mflashkv.io_engine import MFlashIOEngine
 from mflashkv.kv_cache import LookaheadController, SSDPagedKVCache, TOKENS_PER_PAGE
 from mflashkv.ple_ssd import SSDNGramEmbedding
+from mflashkv.quest_indexer import QuestPageIndexer
 from mflashkv.safetensors_index import SafetensorsShardIndex
 
 try:
@@ -185,10 +186,12 @@ class MFlashKVSession:
         engine: MFlashIOEngine,
         wired_cap_mb: int | None = 11264,
         enable_lookahead: bool = True,
+        indexer_mode: str = "trained",
     ) -> None:
         self.model = model
         self.engine = engine
-        self.enable_lookahead = enable_lookahead
+        self.enable_lookahead = enable_lookahead and (indexer_mode == "trained")
+        self.indexer_mode = indexer_mode
         self.lookahead = LookaheadController(engine, lead=3)
 
         if hasattr(mx, "set_wired_limit"):
@@ -225,7 +228,17 @@ class MFlashKVSession:
         for idx, layer in enumerate(self.model.layers):
             if layer.layer_type == "full_attention":
                 ssd_kv = SSDPagedKVCache(self.engine, self.layer_to_slot[idx])
-                caches.append(CacheList(ssd_kv, KVCache()))
+                if self.indexer_mode == "quest":
+                    attn = layer.self_attn
+                    budget = getattr(attn.indexer, "token_budget", 2048)
+                    q_idx = QuestPageIndexer(
+                        n_kv_heads=attn.n_kv_heads,
+                        head_dim=attn.head_dim,
+                        token_budget=budget,
+                    )
+                    caches.append(CacheList(ssd_kv, q_idx))
+                else:
+                    caches.append(CacheList(ssd_kv, KVCache()))
             else:
                 caches.append(ArraysCache(2 if layer.ple is None else 4))
         return caches
@@ -258,8 +271,12 @@ class MFlashKVSession:
         ssd_kv.append(k, v)
         kv_len = ssd_kv.offset
 
-        # Exact in-RAM sparse selection at layer L
-        selection = attn.indexer(x, idx_cache)
+        # Exact in-RAM sparse selection at layer L (trained QSAIndexer OR training-free Quest)
+        if isinstance(idx_cache, QuestPageIndexer):
+            idx_cache.append_keys(k)
+            selection = idx_cache.select_pages(q, kv_len)
+        else:
+            selection = attn.indexer(x, idx_cache)
 
         if selection is None:
             # Context fits within indexer budget (<= 2048 tokens): dense causal attention
