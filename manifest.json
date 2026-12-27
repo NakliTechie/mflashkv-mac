@@ -44,6 +44,22 @@
       "status": "implemented"
     },
     {
+      "name": "generate",
+      "cli": "mflashkv generate --model <path> --prompt <text> [--kv-dtype bf16|fp8] [--indexer trained|quest] [--speculative] [--encrypt-kv] [--json]",
+      "purpose": "Generate text using Qwen4 or any mlx-lm GQA model with NVMe-paged KV cache.",
+      "delegable": true,
+      "idempotent": true,
+      "status": "implemented"
+    },
+    {
+      "name": "serve",
+      "cli": "mflashkv serve --model <path> [--host 127.0.0.1] [--port 8080] [--kv-dtype bf16|fp8] [--indexer trained|quest] [--encrypt-kv]",
+      "purpose": "Start a local OpenAI-compatible HTTP server (/v1/models, /v1/chat/completions with streaming).",
+      "delegable": false,
+      "idempotent": false,
+      "status": "implemented"
+    },
+    {
       "name": "delete-model-weights",
       "cli": null,
       "purpose": "Delete downloaded multi-GB weights from disk.",

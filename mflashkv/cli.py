@@ -141,6 +141,80 @@ def cmd_benchmark(args: argparse.Namespace) -> int:
     return _emit(payload, args.json)
 
 
+def cmd_generate(args: argparse.Namespace) -> int:
+    from mflashkv.server import MFlashRunner
+
+    runner = MFlashRunner(
+        model_dir=args.model,
+        index_path=args.index,
+        kv_dtype=args.kv_dtype,
+        indexer_mode=args.indexer,
+        kv_cache_mb=args.kv_cache_mb,
+        experts_per_layer=args.experts_per_layer,
+        wired_cap_mb=args.wired_cap_mb,
+        speculative=args.speculative,
+        encrypt_pages=args.encrypt_kv,
+    )
+    try:
+        if args.json:
+            text, stats = runner.generate(
+                args.prompt, max_tokens=args.max_tokens, temperature=args.temperature
+            )
+            return _emit(
+                {"verdict": "OK", "model": runner.model_name, "text": text, "stats": stats},
+                as_json=True,
+            )
+        final_stats: dict = {}
+        for delta, stats in runner.stream_generate(
+            args.prompt, max_tokens=args.max_tokens, temperature=args.temperature
+        ):
+            if delta:
+                print(delta, end="", flush=True)
+            if stats is not None:
+                final_stats = stats
+        print(
+            f"\n\n[{final_stats.get('prompt_tokens', 0)} prompt tok @ "
+            f"{final_stats.get('prefill_tok_s', 0)} tok/s | "
+            f"{final_stats.get('completion_tokens', 0)} gen tok @ "
+            f"{final_stats.get('decode_tok_s', 0)} tok/s | "
+            f"peak GPU {final_stats.get('peak_gpu_mb', 0)} MiB]",
+            file=sys.stderr,
+        )
+        return 0
+    finally:
+        runner.close()
+
+
+def cmd_serve(args: argparse.Namespace) -> int:
+    from mflashkv.server import MFlashRunner, make_openai_server
+
+    runner = MFlashRunner(
+        model_dir=args.model,
+        index_path=args.index,
+        kv_dtype=args.kv_dtype,
+        indexer_mode=args.indexer,
+        kv_cache_mb=args.kv_cache_mb,
+        experts_per_layer=args.experts_per_layer,
+        wired_cap_mb=args.wired_cap_mb,
+        speculative=args.speculative,
+        encrypt_pages=args.encrypt_kv,
+    )
+    srv = make_openai_server(runner, host=args.host, port=args.port)
+    print(
+        f"[mflashkv serve] listening on http://{args.host}:{args.port} "
+        f"(model={runner.model_name}, kv={runner.kv_dtype}, indexer={runner.indexer_mode}, load={runner.load_s}s)",
+        flush=True,
+    )
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        srv.server_close()
+        runner.close()
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="mflashkv")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -177,6 +251,36 @@ def main(argv: list[str] | None = None) -> int:
     p_bmark.add_argument("--no-baseline", action="store_true")
     p_bmark.add_argument("--json", action="store_true")
     p_bmark.set_defaults(func=cmd_benchmark)
+
+    p_gen = sub.add_parser("generate", help="Generate text from Qwen4 or any mlx-lm GQA model with NVMe KV")
+    p_gen.add_argument("--model", default=str(DEFAULT_MODEL_ROOT / "qwen4-35b-a3b-4bit"))
+    p_gen.add_argument("--index", default=str(DEFAULT_MODEL_ROOT / "weights" / "qwen4-index.safetensors"))
+    p_gen.add_argument("--prompt", required=True)
+    p_gen.add_argument("--max-tokens", type=int, default=128)
+    p_gen.add_argument("--temperature", type=float, default=0.0)
+    p_gen.add_argument("--kv-dtype", choices=["bf16", "fp8"], default="bf16")
+    p_gen.add_argument("--indexer", choices=["trained", "quest"], default="trained")
+    p_gen.add_argument("--kv-cache-mb", type=int, default=1024)
+    p_gen.add_argument("--experts-per-layer", type=int, default=256)
+    p_gen.add_argument("--wired-cap-mb", type=int, default=0)
+    p_gen.add_argument("--speculative", action="store_true")
+    p_gen.add_argument("--encrypt-kv", action="store_true")
+    p_gen.add_argument("--json", action="store_true")
+    p_gen.set_defaults(func=cmd_generate)
+
+    p_srv = sub.add_parser("serve", help="Start local OpenAI-compatible HTTP server (/v1/chat/completions)")
+    p_srv.add_argument("--model", default=str(DEFAULT_MODEL_ROOT / "qwen4-35b-a3b-4bit"))
+    p_srv.add_argument("--index", default=str(DEFAULT_MODEL_ROOT / "weights" / "qwen4-index.safetensors"))
+    p_srv.add_argument("--host", default="127.0.0.1")
+    p_srv.add_argument("--port", type=int, default=8080)
+    p_srv.add_argument("--kv-dtype", choices=["bf16", "fp8"], default="bf16")
+    p_srv.add_argument("--indexer", choices=["trained", "quest"], default="trained")
+    p_srv.add_argument("--kv-cache-mb", type=int, default=1024)
+    p_srv.add_argument("--experts-per-layer", type=int, default=256)
+    p_srv.add_argument("--wired-cap-mb", type=int, default=0)
+    p_srv.add_argument("--speculative", action="store_true")
+    p_srv.add_argument("--encrypt-kv", action="store_true")
+    p_srv.set_defaults(func=cmd_serve)
 
     args = parser.parse_args(argv)
     return args.func(args)

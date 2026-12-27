@@ -17,6 +17,8 @@ class _MFlashKVConfig(ctypes.Structure):
         ("cache_capacity_pages", ctypes.c_uint32),
         ("io_threads", ctypes.c_uint32),
         ("use_metal_shared", ctypes.c_uint32),
+        ("encrypt_pages", ctypes.c_uint32),
+        ("open_existing", ctypes.c_uint32),
     ]
 
 
@@ -68,7 +70,8 @@ class MFlashStats:
 
 
 def _default_lib_path() -> Path:
-    return Path(__file__).resolve().parent.parent / "build" / "libmflashkv_io.dylib"
+    ext = "dylib" if __import__("sys").platform == "darwin" else "so"
+    return Path(__file__).resolve().parent.parent / "build" / f"libmflashkv_io.{ext}"
 
 
 def _load_library(lib_path: Path | None = None) -> ctypes.CDLL:
@@ -141,6 +144,12 @@ def _load_library(lib_path: Path | None = None) -> ctypes.CDLL:
     lib.mflashkv_eviction_count.argtypes = [vp]
     lib.mflashkv_eviction_count.restype = u64
 
+    lib.mflashkv_save_session_index.argtypes = [vp, ctypes.c_char_p]
+    lib.mflashkv_save_session_index.restype = ctypes.c_int
+
+    lib.mflashkv_load_session_index.argtypes = [vp, ctypes.c_char_p]
+    lib.mflashkv_load_session_index.restype = ctypes.c_int
+
     return lib
 
 
@@ -155,6 +164,8 @@ class MFlashIOEngine:
         cache_capacity_pages: int = 16384,
         io_threads: int = 8,
         use_metal_shared: bool = True,
+        encrypt_pages: bool = False,
+        open_existing: bool = False,
         lib_path: Path | None = None,
     ) -> None:
         self._lib = _load_library(lib_path)
@@ -162,6 +173,7 @@ class MFlashIOEngine:
         self.num_kv_layers = num_kv_layers
         self.page_bytes = page_bytes
         self.cache_capacity_pages = cache_capacity_pages
+        self.encrypt_pages = encrypt_pages
 
         cfg = _MFlashKVConfig(
             kv_store_path=str(self.kv_store_path).encode("utf-8"),
@@ -170,6 +182,8 @@ class MFlashIOEngine:
             cache_capacity_pages=cache_capacity_pages,
             io_threads=io_threads,
             use_metal_shared=1 if use_metal_shared else 0,
+            encrypt_pages=1 if encrypt_pages else 0,
+            open_existing=1 if open_existing else 0,
         )
         self._handle = self._lib.mflashkv_create(ctypes.byref(cfg))
         if not self._handle:
@@ -347,6 +361,20 @@ class MFlashIOEngine:
     @property
     def has_evictions(self) -> bool:
         return bool(self._lib.mflashkv_eviction_count(self._handle) > 0)
+
+    def save_session_index(self, index_path: str | Path) -> None:
+        rc = self._lib.mflashkv_save_session_index(
+            self._handle, str(index_path).encode("utf-8")
+        )
+        if rc != 0:
+            raise OSError(f"mflashkv_save_session_index failed rc={rc}")
+
+    def load_session_index(self, index_path: str | Path) -> None:
+        rc = self._lib.mflashkv_load_session_index(
+            self._handle, str(index_path).encode("utf-8")
+        )
+        if rc != 0:
+            raise OSError(f"mflashkv_load_session_index failed rc={rc}")
 
     def stats(self) -> MFlashStats:
         st = _MFlashKVStats()
