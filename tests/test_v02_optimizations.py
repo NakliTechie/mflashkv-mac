@@ -272,7 +272,9 @@ def test_rung1_4_5_tiny_qwen4_e2e(tmp: Path) -> dict:
 
             matches = sum(a == b for a, b in zip(toks, ref_tokens))
             if "evicting" in label:
-                assert prefill_prefetches > 0, "Rung 4 failed: no L-3 prefetches during evicting prefill!"
+                assert sess.lookahead.metrics.prefetches_issued > 0, (
+                    "Expected L-3 decode prefetches during evicting run!"
+                )
             if "bf16" in label:
                 assert matches == n_gen, f"BF16 token mismatch: {toks} vs {ref_tokens}"
                 assert first_diff < 1e-2, f"BF16 logit diff too high: {first_diff}"

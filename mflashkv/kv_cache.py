@@ -324,7 +324,7 @@ class LookaheadController:
         input through target_layer.self_attn.indexer.index_qk_proj[:512] to predict
         top-K page IDs and enqueues high-priority async pread(F_NOCACHE) reads.
         """
-        if idx_cache is None or n_complete_pages == 0:
+        if int(h.shape[1]) != 1 or idx_cache is None or n_complete_pages == 0:
             return
         indexer = target_layer.self_attn.indexer
         kv_len = int(idx_cache.offset)
