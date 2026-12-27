@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mflashkv-mac"
-version = "0.1.0"
+version = "0.3.0"
 description = "Apple Silicon (Metal) MFlashKV runtime with unified SSD streaming for cold KV pages, PLE n-gram tables, and MoE routed experts."
 readme = "README.md"
 license = { text = "Apache-2.0" }
@@ -15,6 +15,9 @@ dependencies = [
     "safetensors>=0.4.0",
     "numpy>=1.26.0",
 ]
+
+[project.optional-dependencies]
+cpp = ["nanobind>=2.0"]
 
 [project.scripts]
 mflashkv = "mflashkv.cli:main"

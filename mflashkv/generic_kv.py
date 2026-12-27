@@ -280,6 +280,7 @@ def make_ssd_prompt_cache(
     sbox_pages: int = 16,
     refresh_interval: int = 16,
     io_threads: int = 8,
+    encrypt_pages: bool = False,
 ) -> tuple[list[GenericSSDKVCache], MFlashIOEngine]:
     """Create a model-agnostic NVMe-paged KV cache list for any standard mlx-lm GQA/MHA model."""
     layers = model.layers
@@ -300,6 +301,7 @@ def make_ssd_prompt_cache(
         cache_capacity_pages=cap_pages,
         io_threads=io_threads,
         use_metal_shared=True,
+        encrypt_pages=encrypt_pages,
     )
     caches = [
         GenericSSDKVCache(

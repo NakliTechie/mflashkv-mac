@@ -144,17 +144,30 @@ def cmd_benchmark(args: argparse.Namespace) -> int:
 def cmd_generate(args: argparse.Namespace) -> int:
     from mflashkv.server import MFlashRunner
 
-    runner = MFlashRunner(
-        model_dir=args.model,
-        index_path=args.index,
-        kv_dtype=args.kv_dtype,
-        indexer_mode=args.indexer,
-        kv_cache_mb=args.kv_cache_mb,
-        experts_per_layer=args.experts_per_layer,
-        wired_cap_mb=args.wired_cap_mb,
-        speculative=args.speculative,
-        encrypt_pages=args.encrypt_kv,
-    )
+    try:
+        runner = MFlashRunner(
+            model_dir=args.model,
+            index_path=args.index,
+            kv_dtype=args.kv_dtype,
+            indexer_mode=args.indexer,
+            kv_cache_mb=args.kv_cache_mb,
+            experts_per_layer=args.experts_per_layer,
+            wired_cap_mb=args.wired_cap_mb,
+            speculative=args.speculative,
+            encrypt_pages=args.encrypt_kv,
+        )
+    except FileNotFoundError as exc:
+        return _emit(
+            {
+                "verdict": "MODEL_MISSING",
+                "summary": str(exc),
+                "remedy": (
+                    "Download Qwen4-35B-A3B-4bit per README.md, or pass any mlx-lm Hugging Face model "
+                    "(e.g. mflashkv generate --model mlx-community/Qwen3-4B-4bit --prompt 'Hello')."
+                ),
+            },
+            as_json=args.json,
+        )
     try:
         if args.json:
             text, stats = runner.generate(
@@ -188,17 +201,30 @@ def cmd_generate(args: argparse.Namespace) -> int:
 def cmd_serve(args: argparse.Namespace) -> int:
     from mflashkv.server import MFlashRunner, make_openai_server
 
-    runner = MFlashRunner(
-        model_dir=args.model,
-        index_path=args.index,
-        kv_dtype=args.kv_dtype,
-        indexer_mode=args.indexer,
-        kv_cache_mb=args.kv_cache_mb,
-        experts_per_layer=args.experts_per_layer,
-        wired_cap_mb=args.wired_cap_mb,
-        speculative=args.speculative,
-        encrypt_pages=args.encrypt_kv,
-    )
+    try:
+        runner = MFlashRunner(
+            model_dir=args.model,
+            index_path=args.index,
+            kv_dtype=args.kv_dtype,
+            indexer_mode=args.indexer,
+            kv_cache_mb=args.kv_cache_mb,
+            experts_per_layer=args.experts_per_layer,
+            wired_cap_mb=args.wired_cap_mb,
+            speculative=args.speculative,
+            encrypt_pages=args.encrypt_kv,
+        )
+    except FileNotFoundError as exc:
+        return _emit(
+            {
+                "verdict": "MODEL_MISSING",
+                "summary": str(exc),
+                "remedy": (
+                    "Download Qwen4-35B-A3B-4bit per README.md, or pass any mlx-lm Hugging Face model "
+                    "(e.g. mflashkv serve --model mlx-community/Qwen3-4B-4bit --port 8080)."
+                ),
+            },
+            as_json=False,
+        )
     srv = make_openai_server(runner, host=args.host, port=args.port)
     print(
         f"[mflashkv serve] listening on http://{args.host}:{args.port} "
@@ -219,9 +245,9 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="mflashkv")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_status = sub.add_parser("status", help="Single perception act")
-    p_status.add_argument("--model-dir", default=None)
-    p_status.add_argument("--json", action="store_true")
+    p_status = sub.add_parser("status", help="Check native libraries, hardware budget, and model readiness")
+    p_status.add_argument("--model-dir", default=None, help="Path to downloaded Qwen4 model root")
+    p_status.add_argument("--json", action="store_true", help="Output machine-readable JSON")
     p_status.set_defaults(func=cmd_status)
 
     p_bench = sub.add_parser("bench-ssd", help="Run mixed-load SSD contention microbenchmark")
@@ -239,7 +265,7 @@ def main(argv: list[str] | None = None) -> int:
     p_parity.add_argument("--json", action="store_true")
     p_parity.set_defaults(func=cmd_verify_parity)
 
-    p_bmark = sub.add_parser("benchmark", help="Run locked dev/lockbox benchmark")
+    p_bmark = sub.add_parser("benchmark", help="Run throughput, memory, and needle-retrieval benchmark")
     p_bmark.add_argument("--split", choices=["dev", "lockbox"], default="dev")
     p_bmark.add_argument("--model", default=str(DEFAULT_MODEL_ROOT / "qwen4-35b-a3b-4bit"))
     p_bmark.add_argument("--index", default=str(DEFAULT_MODEL_ROOT / "weights" / "qwen4-index.safetensors"))
@@ -253,33 +279,33 @@ def main(argv: list[str] | None = None) -> int:
     p_bmark.set_defaults(func=cmd_benchmark)
 
     p_gen = sub.add_parser("generate", help="Generate text from Qwen4 or any mlx-lm GQA model with NVMe KV")
-    p_gen.add_argument("--model", default=str(DEFAULT_MODEL_ROOT / "qwen4-35b-a3b-4bit"))
-    p_gen.add_argument("--index", default=str(DEFAULT_MODEL_ROOT / "weights" / "qwen4-index.safetensors"))
-    p_gen.add_argument("--prompt", required=True)
-    p_gen.add_argument("--max-tokens", type=int, default=128)
-    p_gen.add_argument("--temperature", type=float, default=0.0)
-    p_gen.add_argument("--kv-dtype", choices=["bf16", "fp8"], default="bf16")
-    p_gen.add_argument("--indexer", choices=["trained", "quest"], default="trained")
-    p_gen.add_argument("--kv-cache-mb", type=int, default=1024)
-    p_gen.add_argument("--experts-per-layer", type=int, default=256)
-    p_gen.add_argument("--wired-cap-mb", type=int, default=0)
-    p_gen.add_argument("--speculative", action="store_true")
-    p_gen.add_argument("--encrypt-kv", action="store_true")
-    p_gen.add_argument("--json", action="store_true")
+    p_gen.add_argument("--model", default=str(DEFAULT_MODEL_ROOT / "qwen4-35b-a3b-4bit"), help="Local model dir or Hugging Face repo ID")
+    p_gen.add_argument("--index", default=str(DEFAULT_MODEL_ROOT / "weights" / "qwen4-index.safetensors"), help="Path to qwen4-index.safetensors (optional with --indexer quest)")
+    p_gen.add_argument("--prompt", required=True, help="Input prompt text")
+    p_gen.add_argument("--max-tokens", type=int, default=128, help="Max tokens to generate")
+    p_gen.add_argument("--temperature", type=float, default=0.0, help="Sampling temperature (0 = greedy)")
+    p_gen.add_argument("--kv-dtype", choices=["bf16", "fp8"], default="bf16", help="KV page format: bf16 (8 KiB) or scaled fp8 (4 KiB)")
+    p_gen.add_argument("--indexer", choices=["trained", "quest"], default="trained", help="Sparse KV selector: trained L-3 or training-free Quest")
+    p_gen.add_argument("--kv-cache-mb", type=int, default=1024, help="In-RAM KV LRU pool size in MiB")
+    p_gen.add_argument("--experts-per-layer", type=int, default=256, help="Resident MoE experts per layer (56 for 16-24 GB Macs, 256 for 64 GB)")
+    p_gen.add_argument("--wired-cap-mb", type=int, default=0, help="Metal wired RAM cap in MiB (0 = uncapped)")
+    p_gen.add_argument("--speculative", action="store_true", help="Enable lossless K=4 prompt-lookup speculative verify (greedy)")
+    p_gen.add_argument("--encrypt-kv", action="store_true", help="AES-256-CTR encrypt KV pages on NVMe and crypto-shred key on exit")
+    p_gen.add_argument("--json", action="store_true", help="Output JSON response with stats")
     p_gen.set_defaults(func=cmd_generate)
 
     p_srv = sub.add_parser("serve", help="Start local OpenAI-compatible HTTP server (/v1/chat/completions)")
-    p_srv.add_argument("--model", default=str(DEFAULT_MODEL_ROOT / "qwen4-35b-a3b-4bit"))
-    p_srv.add_argument("--index", default=str(DEFAULT_MODEL_ROOT / "weights" / "qwen4-index.safetensors"))
-    p_srv.add_argument("--host", default="127.0.0.1")
-    p_srv.add_argument("--port", type=int, default=8080)
-    p_srv.add_argument("--kv-dtype", choices=["bf16", "fp8"], default="bf16")
-    p_srv.add_argument("--indexer", choices=["trained", "quest"], default="trained")
-    p_srv.add_argument("--kv-cache-mb", type=int, default=1024)
-    p_srv.add_argument("--experts-per-layer", type=int, default=256)
-    p_srv.add_argument("--wired-cap-mb", type=int, default=0)
-    p_srv.add_argument("--speculative", action="store_true")
-    p_srv.add_argument("--encrypt-kv", action="store_true")
+    p_srv.add_argument("--model", default=str(DEFAULT_MODEL_ROOT / "qwen4-35b-a3b-4bit"), help="Local model dir or Hugging Face repo ID")
+    p_srv.add_argument("--index", default=str(DEFAULT_MODEL_ROOT / "weights" / "qwen4-index.safetensors"), help="Path to qwen4-index.safetensors (optional with --indexer quest)")
+    p_srv.add_argument("--host", default="127.0.0.1", help="Bind host (default 127.0.0.1)")
+    p_srv.add_argument("--port", type=int, default=8080, help="Bind port (default 8080)")
+    p_srv.add_argument("--kv-dtype", choices=["bf16", "fp8"], default="bf16", help="KV page format: bf16 (8 KiB) or scaled fp8 (4 KiB)")
+    p_srv.add_argument("--indexer", choices=["trained", "quest"], default="trained", help="Sparse KV selector: trained L-3 or training-free Quest")
+    p_srv.add_argument("--kv-cache-mb", type=int, default=1024, help="In-RAM KV LRU pool size in MiB")
+    p_srv.add_argument("--experts-per-layer", type=int, default=256, help="Resident MoE experts per layer (56 for 16-24 GB Macs, 256 for 64 GB)")
+    p_srv.add_argument("--wired-cap-mb", type=int, default=0, help="Metal wired RAM cap in MiB (0 = uncapped)")
+    p_srv.add_argument("--speculative", action="store_true", help="Enable lossless K=4 prompt-lookup speculative verify")
+    p_srv.add_argument("--encrypt-kv", action="store_true", help="AES-256-CTR encrypt KV pages on NVMe and crypto-shred key on exit")
     p_srv.set_defaults(func=cmd_serve)
 
     args = parser.parse_args(argv)

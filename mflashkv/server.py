@@ -51,9 +51,11 @@ class MFlashRunner:
         kv_store_dir: str | Path | None = None,
         encrypt_pages: bool = False,
     ) -> None:
+        self.model_spec = str(model_dir)
         self.model_dir = Path(model_dir)
         self.model_name = self.model_dir.name
         self.kv_dtype = kv_dtype
+        self.kv_cache_mb = kv_cache_mb
         self.indexer_mode = indexer_mode
         self.prefill_chunk = prefill_chunk
         self.speculative = speculative
@@ -69,9 +71,20 @@ class MFlashRunner:
         self._work_dir.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
 
-        cfg = json.loads((self.model_dir / "config.json").read_text(encoding="utf-8"))
-        mtype = str(cfg.get("model_type", "")).lower()
-        self.is_qwen4 = mtype in ("qwen4_moe", "qwen4_exp")
+        cfg_path = self.model_dir / "config.json"
+        if cfg_path.exists():
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            mtype = str(cfg.get("model_type", "")).lower()
+            self.is_qwen4 = mtype in ("qwen4_moe", "qwen4_exp")
+        elif self.model_spec.count("/") == 1 and not self.model_spec.startswith((".", "/", "~")):
+            # Hugging Face repo ID (exactly 'org/repo', e.g. mlx-community/Qwen3-4B-4bit)
+            self.is_qwen4 = False
+        else:
+            raise FileNotFoundError(
+                f"Model directory not found: {self.model_spec}. "
+                "Pass a local model path, set MFLASHKV_MODEL_DIR, or pass a Hugging Face repo ID "
+                "(e.g. --model mlx-community/Qwen3-4B-4bit)."
+            )
 
         self.shard_index = None
         self.engine: MFlashIOEngine | None = None
@@ -113,7 +126,7 @@ class MFlashRunner:
         else:
             from mlx_lm import load as mlx_load
 
-            self.model, self.tokenizer = mlx_load(str(self.model_dir))
+            self.model, self.tokenizer = mlx_load(self.model_spec)
 
         eos = getattr(self.tokenizer, "eos_token_id", None)
         if isinstance(eos, list):
@@ -222,8 +235,9 @@ class MFlashRunner:
                 caches, eng = make_ssd_prompt_cache(
                     self.model,
                     kv_store_path=kv_path,
-                    cache_capacity_mb=512,
+                    cache_capacity_mb=getattr(self, "kv_cache_mb", 512),
                     kv_dtype=self.kv_dtype,
+                    encrypt_pages=self.encrypt_pages,
                 )
                 try:
                     logits = None

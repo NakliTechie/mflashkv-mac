@@ -1,12 +1,12 @@
 # mflashkv-mac
 
-Apple Silicon (Metal) port of **MFlashKV** with unified NVMe streaming for cold KV-cache pages, PLE/Engram n-gram tables, and cold MoE routed experts — running `Qwen4-35B-A3B` (32.2 GB at 4-bit) at up to 256K context on Apple Silicon Macs, plus a model-agnostic `mlx-lm` `KVCache` adapter for standard GQA models.
+Apple Silicon (Metal) port of **MFlashKV** with unified NVMe streaming for cold KV-cache pages, PLE/Engram n-gram tables, and cold MoE routed experts — running `Qwen4-35B-A3B` (32.2 GB at 4-bit) at up to 256K context on Apple Silicon Macs, plus a drop-in NVMe `KVCache` adapter and OpenAI-compatible server for standard `mlx-lm` GQA models.
 
 ![MFlashKV v0.2 vs Plain MLX benchmark comparison](docs/results.png)
 
 ## Install
 
-Requires Apple Silicon macOS with Xcode Command Line Tools (`clang++`, Metal) and `uv` (Python 3.12).
+Requires Apple Silicon macOS with Xcode Command Line Tools (`clang++`, Metal) and `uv` (Python 3.12). Linux (`g++`, optional `liburing-dev`) builds `build/libmflashkv_io.so` via the same script.
 
 ```bash
 git clone https://github.com/NakliTechie/mflashkv-mac.git
@@ -16,30 +16,37 @@ uv venv --python 3.12 .venv
 uv pip install --python .venv/bin/python "git+https://github.com/ml-explore/mlx-lm.git" safetensors numpy nanobind
 uv pip install --python .venv/bin/python --no-deps -e .
 bash native/build.sh
-
-export MFLASHKV_MODEL_DIR=./models/qwen4-35b-a3b-mflashkv
-hf download mlx-community/Qwen4-35B-A3B-4bit --local-dir "$MFLASHKV_MODEL_DIR/qwen4-35b-a3b-4bit"
-hf download saladday1/Qwen4-35B-A3B-MFlashKV weights/qwen4-index.safetensors --local-dir "$MFLASHKV_MODEL_DIR"
 ```
 
-## Try it
+## Quick start
+
+Run any `mlx-lm` GQA model (Llama, Qwen3, Gemma, Mistral) straight from Hugging Face with NVMe-paged KV cache:
 
 ```bash
-.venv/bin/mflashkv status --json
-.venv/bin/mflashkv bench-ssd --json
-.venv/bin/mflashkv verify-parity --json
-.venv/bin/python eval/ladder_multi.py --trials 1 --modes mflashkv_full_moe --lengths 32768 65536 131072 --kv-dtype bf16
-.venv/bin/python eval/ladder_multi.py --trials 1 --modes mflashkv_full_moe --lengths 32768 65536 --kv-dtype fp8 --indexer quest
+.venv/bin/mflashkv generate --model mlx-community/Qwen3-4B-4bit --kv-dtype fp8 --prompt "Explain KV paging in one paragraph."
+.venv/bin/mflashkv serve --model mlx-community/Qwen3-4B-4bit --kv-dtype fp8 --encrypt-kv --port 8080
+```
+
+Or download `Qwen4-35B-A3B-4bit` for full 3-surface streaming (KV + PLE + MoE):
+
+```bash
+export MFLASHKV_MODEL_DIR=./models/qwen4-35b-a3b-mflashkv
+.venv/bin/hf download mlx-community/Qwen4-35B-A3B-4bit --local-dir "$MFLASHKV_MODEL_DIR/qwen4-35b-a3b-4bit"
+.venv/bin/hf download saladday1/Qwen4-35B-A3B-MFlashKV weights/qwen4-index.safetensors --local-dir "$MFLASHKV_MODEL_DIR"
+
+.venv/bin/mflashkv status
+.venv/bin/mflashkv generate --prompt "Summarize the architecture of Qwen4." --kv-dtype fp8 --speculative
+.venv/bin/mflashkv serve --port 8080 --kv-dtype fp8 --encrypt-kv
 ```
 
 ## Architecture
 
-`Qwen4-35B-A3B` (4-bit MLX) is 32.18 GB on disk: ~11.5 GB PLE/Engram n-gram tables, ~17.3 GB MoE routed experts, and ~3.4 GB resident backbone. `mflashkv-mac` keeps the resident backbone plus configurable LRU caches in unified memory, offloading cold surfaces behind one priority `pread(F_NOCACHE)` async I/O scheduler (`build/libmflashkv_io.dylib`) and a native C++20 `libmlx` primitive (`mflashkv/_cpp_ops*.so`):
+`Qwen4-35B-A3B` (4-bit MLX) is 32.18 GB on disk: ~11.5 GB PLE/Engram n-gram tables, ~17.3 GB MoE routed experts, and ~3.4 GB resident backbone. `mflashkv-mac` keeps the resident backbone plus configurable LRU caches in unified memory, offloading cold surfaces behind one priority `pread(F_NOCACHE)` async I/O scheduler (`build/libmflashkv_io.dylib`, or `libmflashkv_io.so` with `io_uring` on Linux) and a native C++20 `libmlx` primitive (`mflashkv/_cpp_ops*.so`):
 
-- **Cold KV pages (high priority):** APFS 4 KiB-aligned KV store supporting both 8 KiB BF16 and per-head scaled 4 KiB FP8 E4M3 pages, gathered zero-sync via `MFlashKVGatherDecode` on MLX's C++ CPU command encoder. Supports both trained `L−3` `qwen4-index.safetensors` (eviction-gated, 95.9%–97.6% recall) and **training-free Quest Level-2 Super-Box + staggered `ri=16` centroids** (`--indexer quest`, zero trained weights).
+- **Cold KV pages (high priority):** APFS 4 KiB-aligned KV store (8 KiB BF16 or per-head scaled 4 KiB FP8 E4M3), gathered zero-sync via `MFlashKVGatherDecode`. Supports trained `L−3` `qwen4-index.safetensors`, training-free **Quest Level-2 Super-Box + staggered `ri=16`** (`--indexer quest`), optional **AES-256-CTR page encryption + crypto-shredding** (`--encrypt-kv`), and atomic session save/resume.
 - **PLE / Engram n-gram rows (high priority):** Token-entry async 16-head parallel `pread` overlapped with `embed_tokens` + layer 0 (`0.0` max error, saves ~11.5 GB RAM).
-- **Cold MoE routed experts (normal priority):** Contiguous per-layer expert slabs with sorted `mx.gather_qmm`, `L+1` staging, and lossless `K=4` speculative verification (`mflashkv/speculative.py`).
-- **Model-agnostic `mlx-lm` adapter:** `make_ssd_prompt_cache()` in `mflashkv/generic_kv.py` provides a drop-in NVMe-paged `KVCache` for standard GQA models (Llama, Qwen3, Gemma, Mistral).
+- **Cold MoE routed experts (normal priority):** Contiguous per-layer expert slabs with sorted `mx.gather_qmm`, multi-timescale EMA eviction, `L+1` staging, and lossless `K=4` speculative verify (`--speculative`).
+- **Model-agnostic `mlx-lm` adapter:** `make_ssd_prompt_cache()` (`mflashkv/generic_kv.py`) + OpenAI-compatible `/v1/chat/completions` server (`mflashkv serve`).
 
 ## Benchmarks (Internal NVMe, Uncapped)
 
@@ -81,9 +88,9 @@ hf download saladday1/Qwen4-35B-A3B-MFlashKV weights/qwen4-index.safetensors --l
 
 Built on the ideas and checkpoints from:
 - **[MiniMax-AI/MFlashKV](https://github.com/MiniMax-AI/MFlashKV)** — SSD-backed KV paging with multi-layer lookahead prefetch and in-VRAM reselection.
-- **[saladday1/Qwen4-35B-A3B-MFlashKV](https://huggingface.co/saladday1/Qwen4-35B-A3B-MFlashKV)** — the 65 MiB `L−3` sparse attention indexer (`qwen4-index.safetensors`) and SSD n-gram embedding design.
-- **[davidtai/mlx-stream](https://github.com/davidtai/mlx-stream)** — training-free `L+1` MoE router lookahead with a no-evict rule on Apple Silicon.
-- **Quest** (Tang et al.) & **HorizonKV** — min-max KV page centroids, Level-2 Super-Box pruning, and staggered refresh intervals.
+- **[saladday1/Qwen4-35B-A3B-MFlashKV](https://huggingface.co/saladday1/Qwen4-35B-A3B-MFlashKV)** — 65 MiB `L−3` sparse attention indexer (`qwen4-index.safetensors`) and SSD n-gram embedding design.
+- **[davidtai/mlx-stream](https://github.com/davidtai/mlx-stream)** & **[grdi1/moe-expert-forecast](https://github.com/grdi1/moe-expert-forecast)** — `L+1` MoE lookahead and multi-timescale EMA expert eviction.
+- **Quest** (Tang et al.) & **HorizonKV** — min-max KV page centroids, Level-2 Super-Box pruning, staggered refresh, and encrypted cold KV sessions.
 
 ## Docs & License
 
