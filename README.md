@@ -6,12 +6,17 @@ Apple Silicon (Metal) port of **MFlashKV** with unified NVMe streaming for cold 
 
 ## Install
 
-Requires Apple Silicon macOS with Xcode Command Line Tools (`clang++`, Metal) and `uv` (Python 3.12). Linux (`g++`, optional `liburing-dev`) builds `build/libmflashkv_io.so` via the same script.
+**Prebuilt macOS Apple Silicon wheel (Python 3.12, no Xcode required):**
+
+```bash
+uv pip install "git+https://github.com/ml-explore/mlx-lm.git" https://github.com/NakliTechie/mflashkv-mac/releases/download/v0.3.0/mflashkv_mac-0.3.0-cp312-cp312-macosx_14_0_arm64.whl
+```
+
+**Or build from source** (macOS Apple Silicon with Xcode CLT, or Linux with `g++` + optional `liburing-dev`):
 
 ```bash
 git clone https://github.com/NakliTechie/mflashkv-mac.git
 cd mflashkv-mac
-
 uv venv --python 3.12 .venv
 uv pip install --python .venv/bin/python "git+https://github.com/ml-explore/mlx-lm.git" safetensors numpy nanobind
 uv pip install --python .venv/bin/python --no-deps -e .
