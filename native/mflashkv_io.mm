@@ -5,6 +5,7 @@
 //     -framework Foundation -framework Metal \
 //     native/mflashkv_io.mm -o build/libmflashkv_io.dylib
 
+#import <CommonCrypto/CommonCryptor.h>
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
@@ -87,13 +88,54 @@ struct IOJob {
     std::shared_ptr<TicketState> ticket;
     bool is_kv = true;
     bool is_ple = false;
+    uint32_t layer_slot = 0;
+    uint32_t page_id = 0;
 };
+
+// Hardware-accelerated AES-256-CTR transform (symmetric for encrypt & decrypt)
+static bool aes256_ctr_crypt(
+    const uint8_t key[32],
+    uint32_t layer_slot,
+    uint32_t page_id,
+    uint64_t generation,
+    const uint8_t* src,
+    uint8_t* dst,
+    size_t len
+) {
+    uint8_t iv[16];
+    std::memcpy(iv + 0, &layer_slot, 4);
+    std::memcpy(iv + 4, &page_id, 4);
+    std::memcpy(iv + 8, &generation, 8);
+    CCCryptorRef cryptor = nullptr;
+    CCCryptorStatus st = CCCryptorCreateWithMode(
+        kCCEncrypt,
+        kCCModeCTR,
+        kCCAlgorithmAES,
+        ccNoPadding,
+        iv,
+        key,
+        32,
+        nullptr,
+        0,
+        0,
+        kCCModeOptionCTR_BE,
+        &cryptor
+    );
+    if (st != kCCSuccess || !cryptor) return false;
+    size_t moved = 0;
+    st = CCCryptorUpdate(cryptor, src, len, dst, len, &moved);
+    CCCryptorRelease(cryptor);
+    return (st == kCCSuccess && moved == len);
+}
 
 } // namespace
 
 struct MFlashKVEngine {
     MFlashKVConfig cfg{};
     int kv_fd = -1;
+    uint64_t generation = 1;
+    bool encrypt_pages = false;
+    uint8_t session_key[32]{};
 
     // Contiguous page-aligned cache pool
     id<MTLDevice> mtl_device = nil;
@@ -212,6 +254,12 @@ struct MFlashKVEngine {
             if (r != static_cast<ssize_t>(job.size)) {
                 job.ticket->error.store(-1, std::memory_order_relaxed);
             } else {
+                if (job.is_kv && encrypt_pages) {
+                    auto* p = static_cast<uint8_t*>(job.dst);
+                    if (!aes256_ctr_crypt(session_key, job.layer_slot, job.page_id, generation, p, p, static_cast<size_t>(job.size))) {
+                        job.ticket->error.store(-2, std::memory_order_relaxed);
+                    }
+                }
                 if (job.is_kv) {
                     kv_bytes_read.fetch_add(job.size, std::memory_order_relaxed);
                 } else if (job.is_ple) {
@@ -242,23 +290,41 @@ MFlashKVEngine* mflashkv_create(const MFlashKVConfig* cfg) {
     if (eng->cfg.io_threads == 0) eng->cfg.io_threads = 8;
 
     // Open or create 4 KiB-aligned APFS KV backing file with F_NOCACHE
-    eng->kv_fd = ::open(cfg->kv_store_path, O_RDWR | O_CREAT | O_TRUNC, 0644);
+    eng->encrypt_pages = (cfg->encrypt_pages != 0);
+    if (eng->encrypt_pages) {
+        ::arc4random_buf(eng->session_key, sizeof(eng->session_key));
+    }
+    int open_flags = cfg->open_existing ? O_RDWR : (O_RDWR | O_CREAT | O_TRUNC);
+    eng->kv_fd = ::open(cfg->kv_store_path, open_flags, 0644);
     if (eng->kv_fd < 0) {
         delete eng;
         return nullptr;
     }
     ::fcntl(eng->kv_fd, F_NOCACHE, 1);
 
-    StoreHeader hdr{};
-    hdr.magic = kHeaderMagic;
-    hdr.version = kHeaderVersion;
-    hdr.num_kv_layers = cfg->num_kv_layers;
-    hdr.page_bytes = cfg->page_bytes;
-    hdr.generation = 1;
-    if (::pwrite(eng->kv_fd, &hdr, kHeaderBytes, 0) != static_cast<ssize_t>(kHeaderBytes)) {
-        ::close(eng->kv_fd);
-        delete eng;
-        return nullptr;
+    if (cfg->open_existing) {
+        StoreHeader hdr{};
+        if (::pread(eng->kv_fd, &hdr, kHeaderBytes, 0) != static_cast<ssize_t>(kHeaderBytes) ||
+            hdr.magic != kHeaderMagic || hdr.version != kHeaderVersion ||
+            hdr.num_kv_layers != cfg->num_kv_layers || hdr.page_bytes != cfg->page_bytes) {
+            ::close(eng->kv_fd);
+            delete eng;
+            return nullptr;
+        }
+        eng->generation = hdr.generation;
+    } else {
+        StoreHeader hdr{};
+        hdr.magic = kHeaderMagic;
+        hdr.version = kHeaderVersion;
+        hdr.num_kv_layers = cfg->num_kv_layers;
+        hdr.page_bytes = cfg->page_bytes;
+        hdr.generation = 1;
+        eng->generation = 1;
+        if (::pwrite(eng->kv_fd, &hdr, kHeaderBytes, 0) != static_cast<ssize_t>(kHeaderBytes)) {
+            ::close(eng->kv_fd);
+            delete eng;
+            return nullptr;
+        }
     }
 
     // Allocate contiguous page-aligned shared cache pool
@@ -313,6 +379,9 @@ void mflashkv_destroy(MFlashKVEngine* eng) {
     if (eng->kv_fd >= 0) {
         ::close(eng->kv_fd);
     }
+    // Instant crypto-shredding: wipe ephemeral 256-bit session key from RAM
+    volatile uint8_t* kp = eng->session_key;
+    for (size_t i = 0; i < sizeof(eng->session_key); ++i) kp[i] = 0;
     if (eng->owns_posix_pool && eng->pool_ptr) {
         std::free(eng->pool_ptr);
     }
@@ -343,12 +412,24 @@ int mflashkv_put_pages(
     const uint8_t* src = static_cast<const uint8_t*>(src_pages);
     const size_t pb = eng->cfg.page_bytes;
 
+    std::vector<uint8_t> enc_buf;
+    if (eng->encrypt_pages) {
+        enc_buf.resize(pb);
+    }
+
     for (uint32_t i = 0; i < count; ++i) {
         uint32_t pid = page_ids[i];
         uint64_t off = eng->page_file_offset(layer_slot, pid);
         const uint8_t* page_src = src + static_cast<size_t>(i) * pb;
+        const uint8_t* disk_src = page_src;
+        if (eng->encrypt_pages) {
+            if (!aes256_ctr_crypt(eng->session_key, layer_slot, pid, eng->generation, page_src, enc_buf.data(), pb)) {
+                return -3;
+            }
+            disk_src = enc_buf.data();
+        }
 
-        ssize_t w = ::pwrite(eng->kv_fd, page_src, pb, static_cast<off_t>(off));
+        ssize_t w = ::pwrite(eng->kv_fd, disk_src, pb, static_cast<off_t>(off));
         if (w != static_cast<ssize_t>(pb)) {
             return -2;
         }
@@ -478,6 +559,8 @@ uint64_t mflashkv_prefetch_kv_async(
                 job.size = eng->cfg.page_bytes;
                 job.dst = eng->pool_ptr + static_cast<size_t>(s) * eng->cfg.page_bytes;
                 job.is_kv = true;
+                job.layer_slot = layer_slot;
+                job.page_id = page_ids[i];
                 misses.push_back(job);
             }
         }
@@ -649,6 +732,72 @@ void mflashkv_get_stats(MFlashKVEngine* eng, MFlashKVStats* out_stats) {
 
 uint64_t mflashkv_eviction_count(MFlashKVEngine* eng) {
     return eng ? eng->kv_evictions.load(std::memory_order_relaxed) : 0;
+}
+
+int mflashkv_save_session_index(MFlashKVEngine* eng, const char* index_path) {
+    if (!eng || !index_path) return -1;
+    if (::fsync(eng->kv_fd) != 0) return -2;
+
+    std::string tmp_path = std::string(index_path) + ".tmp";
+    int fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) return -3;
+
+    std::lock_guard<std::mutex> lk(eng->index_mu);
+    uint32_t hdr[2] = {kHeaderMagic, static_cast<uint32_t>(eng->block_index.size())};
+    if (::write(fd, hdr, sizeof(hdr)) != static_cast<ssize_t>(sizeof(hdr))) {
+        ::close(fd);
+        return -4;
+    }
+    for (const auto& vec : eng->block_index) {
+        uint32_t n = static_cast<uint32_t>(vec.size());
+        if (::write(fd, &n, sizeof(n)) != static_cast<ssize_t>(sizeof(n))) {
+            ::close(fd);
+            return -5;
+        }
+        if (n > 0) {
+            size_t bytes = static_cast<size_t>(n) * sizeof(MFlashBlockIndexEntry);
+            if (::write(fd, vec.data(), bytes) != static_cast<ssize_t>(bytes)) {
+                ::close(fd);
+                return -6;
+            }
+        }
+    }
+    ::fsync(fd);
+    ::close(fd);
+    if (::rename(tmp_path.c_str(), index_path) != 0) return -7;
+    return 0;
+}
+
+int mflashkv_load_session_index(MFlashKVEngine* eng, const char* index_path) {
+    if (!eng || !index_path) return -1;
+    int fd = ::open(index_path, O_RDONLY);
+    if (fd < 0) return -2;
+
+    uint32_t hdr[2] = {0, 0};
+    if (::read(fd, hdr, sizeof(hdr)) != static_cast<ssize_t>(sizeof(hdr)) ||
+        hdr[0] != kHeaderMagic || hdr[1] != eng->cfg.num_kv_layers) {
+        ::close(fd);
+        return -3;
+    }
+    std::lock_guard<std::mutex> lk(eng->index_mu);
+    eng->block_index.resize(hdr[1]);
+    for (uint32_t l = 0; l < hdr[1]; ++l) {
+        uint32_t n = 0;
+        if (::read(fd, &n, sizeof(n)) != static_cast<ssize_t>(sizeof(n))) {
+            ::close(fd);
+            return -4;
+        }
+        eng->block_index[l].resize(n);
+        if (n > 0) {
+            size_t bytes = static_cast<size_t>(n) * sizeof(MFlashBlockIndexEntry);
+            if (::read(fd, eng->block_index[l].data(), bytes) != static_cast<ssize_t>(bytes)) {
+                ::close(fd);
+                return -5;
+            }
+        }
+    }
+    ::close(fd);
+    return 0;
 }
 
 } // extern "C"

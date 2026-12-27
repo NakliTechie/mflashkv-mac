@@ -22,6 +22,8 @@ typedef struct MFlashKVConfig {
     uint32_t cache_capacity_pages; // Total LRU slots across all KV layers
     uint32_t io_threads;           // Worker threads for pread(F_NOCACHE) (default 8)
     uint32_t use_metal_shared;     // 1 = allocate cache pool as MTLBuffer(storageModeShared)
+    uint32_t encrypt_pages;        // 1 = AES-256-CTR encrypt every KV page on disk & crypto-shred key on destroy
+    uint32_t open_existing;        // 1 = reopen existing KV backing file without O_TRUNC (session resume)
 } MFlashKVConfig;
 
 // 128-byte in-RAM block index entry per (layer, page)
@@ -135,6 +137,10 @@ uint64_t mflashkv_read_file_async(
 
 void mflashkv_get_stats(MFlashKVEngine* eng, MFlashKVStats* out_stats);
 uint64_t mflashkv_eviction_count(MFlashKVEngine* eng);
+
+// Atomic cold session persistence: fsync KV store + write/load block index atomically.
+int mflashkv_save_session_index(MFlashKVEngine* eng, const char* index_path);
+int mflashkv_load_session_index(MFlashKVEngine* eng, const char* index_path);
 
 #ifdef __cplusplus
 }

@@ -68,6 +68,7 @@ class LayerExpertStore:
         max_speculative_slots: int = 8,
         group_size: int = 64,
         bits: int = 4,
+        eviction_policy: str = "ema",
     ) -> None:
         self.layer_idx = layer_idx
         self.shard_index = shard_index
@@ -75,6 +76,7 @@ class LayerExpertStore:
         self.max_speculative_slots = max_speculative_slots
         self.group_size = group_size
         self.bits = bits
+        self.eviction_policy = eviction_policy
 
         prefix = f"model.layers.{layer_idx}.mlp.switch_mlp"
         self.proj_infos: dict[str, TensorSliceInfo | None] = {}
@@ -92,10 +94,39 @@ class LayerExpertStore:
 
         # LRU map: expert_id -> slot index in [0, max_resident_experts)
         self._lru: OrderedDict[int, int] = OrderedDict()
+        # Multi-timescale EMA scores (fast burst + slow domain memory, from moe-expert-forecast)
+        self._ema_fast = np.zeros(self.num_experts, dtype=np.float32)
+        self._ema_slow = np.zeros(self.num_experts, dtype=np.float32)
         self._free_slots: list[int] = list(range(self.max_resident_experts - 1, -1, -1))
         self._pending: dict[int, _PendingExpertRead] = {}
         self._draining: list[_PendingExpertRead] = []
         self.stats = ExpertCacheStats()
+
+    def _evict_one(self, protected: set[int]) -> int:
+        """Evict one resident expert (never evicting `protected`) and return its freed slot."""
+        if self.eviction_policy == "ema":
+            best_eid = -1
+            best_score = float("inf")
+            for eid in self._lru:
+                if eid in protected:
+                    continue
+                score = 0.4 * float(self._ema_fast[eid]) + 0.6 * float(self._ema_slow[eid])
+                if score < best_score:
+                    best_score = score
+                    best_eid = eid
+            if best_eid >= 0:
+                slot = self._lru.pop(best_eid)
+                self.stats.evictions += 1
+                return slot
+        # Fallback: plain LRU
+        for eid in list(self._lru.keys()):
+            if eid not in protected:
+                slot = self._lru.pop(eid)
+                self.stats.evictions += 1
+                return slot
+        _, slot = self._lru.popitem(last=False)
+        self.stats.evictions += 1
+        return slot
 
     def _ensure_slab_allocated(self) -> None:
         if self._slab is not None:
@@ -180,8 +211,7 @@ class LayerExpertStore:
                 if self._free_slots:
                     slot = self._free_slots.pop()
                 else:
-                    _, slot = self._lru.popitem(last=False)
-                    self.stats.evictions += 1
+                    slot = self._evict_one(protected)
                 self._lru[eid] = slot
                 slots_to_fill.append(slot)
 
@@ -259,6 +289,14 @@ class LayerExpertStore:
         assert self._slab is not None
 
         unique_needed = sorted(set(int(e) for e in expert_ids))
+        protected = set(unique_needed)
+        # Update multi-timescale EMA frequency/recency scores
+        self._ema_fast *= 0.85
+        self._ema_slow *= 0.985
+        for eid in unique_needed:
+            self._ema_fast[eid] += 0.15
+            self._ema_slow[eid] += 0.015
+
         to_materialize: list[int] = []
         for eid in unique_needed:
             if eid in self._lru:
@@ -284,8 +322,7 @@ class LayerExpertStore:
                 if self._free_slots:
                     slot = self._free_slots.pop()
                 else:
-                    _, slot = self._lru.popitem(last=False)
-                    self.stats.evictions += 1
+                    slot = self._evict_one(protected)
                 self._lru[eid] = slot
                 slots_updated.append(slot)
                 for tag in self._slab:
