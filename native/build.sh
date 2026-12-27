@@ -30,8 +30,8 @@ if [ "$OS" = "Darwin" ]; then
     clang++ -std=c++20 -O3 -shared -fPIC -undefined dynamic_lookup -DNB_DOMAIN=mlx \
       -I"$ROOT/native" -I"$MLX_DIR/include" -I"$NB_INC" -I"$NB_EXT" -I"$PY_INC" \
       "$ROOT/native/mflashkv_mlx_ops.cpp" "$NB_SRC/nb_combined.cpp" \
-      -L"$MLX_DIR/lib" -Wl,-rpath,"$MLX_DIR/lib" -lmlx \
-      -L"$ROOT/build" -Wl,-rpath,@loader_path/../build -lmflashkv_io \
+      -L"$MLX_DIR/lib" -Wl,-rpath,@loader_path/../mlx/lib -Wl,-rpath,"$MLX_DIR/lib" -lmlx \
+      -L"$ROOT/build" -Wl,-rpath,@loader_path -Wl,-rpath,@loader_path/../build -lmflashkv_io \
       -o "$ROOT/mflashkv/_cpp_ops${EXT_SUFFIX}"
   else
     echo "[skip] nanobind not installed; skipping C++ MLX _cpp_ops extension"

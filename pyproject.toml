@@ -7,7 +7,7 @@ name = "mflashkv-mac"
 version = "0.3.0"
 description = "Apple Silicon (Metal) MFlashKV runtime with unified SSD streaming for cold KV pages, PLE n-gram tables, and MoE routed experts."
 readme = "README.md"
-license = { text = "Apache-2.0" }
+license = "Apache-2.0"
 requires-python = ">=3.12"
 dependencies = [
     "mlx>=0.33.0",
@@ -24,3 +24,6 @@ mflashkv = "mflashkv.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["mflashkv*", "eval*"]
+
+[tool.setuptools.package-data]
+mflashkv = ["*.dylib", "*.so"]

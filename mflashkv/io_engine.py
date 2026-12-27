@@ -71,7 +71,11 @@ class MFlashStats:
 
 def _default_lib_path() -> Path:
     ext = "dylib" if __import__("sys").platform == "darwin" else "so"
-    return Path(__file__).resolve().parent.parent / "build" / f"libmflashkv_io.{ext}"
+    pkg_dir = Path(__file__).resolve().parent
+    bundled = pkg_dir / f"libmflashkv_io.{ext}"
+    if bundled.exists():
+        return bundled
+    return pkg_dir.parent / "build" / f"libmflashkv_io.{ext}"
 
 
 def _load_library(lib_path: Path | None = None) -> ctypes.CDLL:
