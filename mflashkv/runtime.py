@@ -235,6 +235,7 @@ class MFlashKVSession:
                         n_kv_heads=attn.n_kv_heads,
                         head_dim=attn.head_dim,
                         token_budget=budget,
+                        layer_slot=self.layer_to_slot[idx],
                     )
                     caches.append(CacheList(ssd_kv, q_idx))
                 else:

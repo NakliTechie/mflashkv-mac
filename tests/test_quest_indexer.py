@@ -60,6 +60,80 @@ def test_quest_needle_recall() -> dict:
     }
 
 
+def test_quest_64k_superbox_and_staggered_ri() -> dict:
+    """Benchmark Level-2 Super-Box vs flat Quest at 64K tokens + staggered ri=16 speedup."""
+    rng = np.random.default_rng(19)
+    n_tokens = 65536  # 16,384 pages = 1,024 Super-Boxes
+    n_kv_heads = 2
+    n_q_heads = 16
+    head_dim = 256
+    needle_pos = 41217  # page 10304
+    needle_page = needle_pos // 4
+
+    k_np = rng.standard_normal((1, n_kv_heads, n_tokens, head_dim)).astype(np.float32) * 0.25
+    q_np = rng.standard_normal((1, n_q_heads, 1, head_dim)).astype(np.float32) * 0.25
+    sig = rng.standard_normal((head_dim,)).astype(np.float32)
+    sig /= np.linalg.norm(sig)
+    k_np[0, :, needle_pos, :] = sig * 4.0
+    q_np[0, :, 0, :] = sig * 4.0
+
+    q_arr = mx.array(q_np, dtype=mx.bfloat16)
+    q_idx = QuestPageIndexer(
+        n_kv_heads=n_kv_heads,
+        head_dim=head_dim,
+        token_budget=2048,
+        sbox_pages=16,
+        refresh_interval=1,
+    )
+    q_idx.append_keys(mx.array(k_np, dtype=mx.bfloat16))
+    mx.eval(q_idx._k_min_fp8, q_idx._k_max_fp8, q_idx._sb_min_fp8, q_idx._sb_max_fp8)
+    assert q_idx.n_pages == 16384 and q_idx.n_sboxes == 1024
+
+    # Warmup both paths
+    for flag in (False, True):
+        t, v = q_idx.select_pages(q_arr, kv_len=n_tokens, use_superbox=flag)
+        mx.eval(t, v)
+
+    # Benchmark flat (use_superbox=False) vs hierarchical Super-Box (use_superbox=True)
+    N = 10
+    t0 = time.perf_counter()
+    for _ in range(N):
+        t_flat, v_flat = q_idx.select_pages(q_arr, kv_len=n_tokens, use_superbox=False)
+        mx.eval(t_flat, v_flat)
+    flat_ms = (time.perf_counter() - t0) * 1000.0 / N
+
+    t0 = time.perf_counter()
+    for _ in range(N):
+        t_sb, v_sb = q_idx.select_pages(q_arr, kv_len=n_tokens, use_superbox=True)
+        mx.eval(t_sb, v_sb)
+    sb_ms = (time.perf_counter() - t0) * 1000.0 / N
+
+    picked_sb = set(np.array(t_sb[0, 0])[np.array(v_sb[0, 0])].tolist())
+    assert needle_pos in picked_sb, f"Super-Box missed 64K needle_pos={needle_pos}!"
+
+    # Benchmark staggered ri=16 across 16 decode steps
+    q_idx.refresh_interval = 16
+    q_idx._decode_step = 0
+    q_idx._cached_ids = None
+    t0 = time.perf_counter()
+    for _ in range(16):
+        t_ri, v_ri = q_idx.select_pages(q_arr, kv_len=n_tokens, use_superbox=True)
+        mx.eval(t_ri, v_ri)
+    ri16_ms = (time.perf_counter() - t0) * 1000.0 / 16
+
+    return {
+        "context_tokens": n_tokens,
+        "n_pages": q_idx.n_pages,
+        "n_sboxes": q_idx.n_sboxes,
+        "needle_recalled_64k": True,
+        "flat_quest_ms": round(flat_ms, 2),
+        "superbox_ms": round(sb_ms, 2),
+        "superbox_speedup": round(flat_ms / max(sb_ms, 1e-6), 2),
+        "staggered_ri16_ms": round(ri16_ms, 2),
+        "total_speedup_vs_flat": round(flat_ms / max(ri16_ms, 1e-6), 1),
+    }
+
+
 def test_quest_tiny_qwen4_e2e(tmp: Path) -> dict:
     """Verify QuestPageIndexer works end-to-end in MFlashKVSession with NO trained indexer."""
     mdir = tmp / "tiny_quest"
@@ -116,6 +190,7 @@ def main() -> None:
     try:
         out = {
             "quest_needle_recall_8k": test_quest_needle_recall(),
+            "quest_64k_superbox_and_ri16": test_quest_64k_superbox_and_staggered_ri(),
             "quest_tiny_qwen4_e2e": test_quest_tiny_qwen4_e2e(tmp),
         }
         print(json.dumps(out, indent=2))
