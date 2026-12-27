@@ -379,6 +379,27 @@ int mflashkv_put_pages(
             out_cache_slots[i] = slot;
         }
     }
+    // Keep in-RAM block index populated in C++ (avoids per-page Python ctypes loops)
+    {
+        std::lock_guard<std::mutex> ilk(eng->index_mu);
+        auto& vec = eng->block_index[layer_slot];
+        uint32_t max_pid = 0;
+        for (uint32_t i = 0; i < count; ++i) {
+            if (page_ids[i] > max_pid) max_pid = page_ids[i];
+        }
+        if (count > 0 && max_pid >= vec.size()) {
+            vec.resize(max_pid + 1);
+        }
+        for (uint32_t i = 0; i < count; ++i) {
+            uint32_t pid = page_ids[i];
+            auto& e = vec[pid];
+            e.page_id = pid;
+            e.token_start = pid * 4u;
+            e.valid_tokens = 4u;
+            e.flags = 1u;
+            e.kv_scale = 1.0f;
+        }
+    }
     return 0;
 }
 
@@ -536,6 +557,37 @@ int mflashkv_gather_kv_sync(
     return mflashkv_wait(eng, tid);
 }
 
+int mflashkv_gather_copy_sync(
+    MFlashKVEngine* eng,
+    uint32_t layer_slot,
+    const uint32_t* page_ids,
+    uint32_t count,
+    void* dst_pages
+) {
+    if (!eng || !page_ids || !dst_pages || count == 0) return 0;
+    std::vector<int32_t> slots(count, -1);
+    int rc = mflashkv_gather_kv_sync(eng, layer_slot, page_ids, count, slots.data());
+    if (rc != 0) {
+        mflashkv_unpin_slots(eng, slots.data(), count);
+        return rc;
+    }
+    const size_t pb = eng->cfg.page_bytes;
+    uint8_t* dst = static_cast<uint8_t*>(dst_pages);
+    int err = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        int32_t s = slots[i];
+        if (s < 0) {
+            err = -3;
+            break;
+        }
+        std::memcpy(dst + static_cast<size_t>(i) * pb,
+                    eng->pool_ptr + static_cast<size_t>(s) * pb,
+                    pb);
+    }
+    mflashkv_unpin_slots(eng, slots.data(), count);
+    return err;
+}
+
 uint64_t mflashkv_read_file_async(
     MFlashKVEngine* eng,
     int fd,
@@ -593,6 +645,10 @@ void mflashkv_get_stats(MFlashKVEngine* eng, MFlashKVStats* out_stats) {
         out_stats->cache_used_pages = eng->used_pages;
         out_stats->cache_capacity_pages = eng->cfg.cache_capacity_pages;
     }
+}
+
+uint64_t mflashkv_eviction_count(MFlashKVEngine* eng) {
+    return eng ? eng->kv_evictions.load(std::memory_order_relaxed) : 0;
 }
 
 } // extern "C"

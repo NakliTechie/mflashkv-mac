@@ -121,6 +121,9 @@ def _load_library(lib_path: Path | None = None) -> ctypes.CDLL:
     lib.mflashkv_gather_kv_sync.argtypes = [vp, u32, u32p, u32, i32p]
     lib.mflashkv_gather_kv_sync.restype = ctypes.c_int
 
+    lib.mflashkv_gather_copy_sync.argtypes = [vp, u32, u32p, u32, vp]
+    lib.mflashkv_gather_copy_sync.restype = ctypes.c_int
+
     lib.mflashkv_read_file_async.argtypes = [
         vp,
         ctypes.c_int,
@@ -134,6 +137,9 @@ def _load_library(lib_path: Path | None = None) -> ctypes.CDLL:
 
     lib.mflashkv_get_stats.argtypes = [vp, ctypes.POINTER(_MFlashKVStats)]
     lib.mflashkv_get_stats.restype = None
+
+    lib.mflashkv_eviction_count.argtypes = [vp]
+    lib.mflashkv_eviction_count.restype = u64
 
     return lib
 
@@ -284,6 +290,31 @@ class MFlashIOEngine:
             )
         return out_slots
 
+    def gather_copy_sync(
+        self, layer_slot: int, page_ids: np.ndarray, dst: np.ndarray | None = None
+    ) -> np.ndarray:
+        """Gather pages and copy into a contiguous [count, page_bytes] uint8 buffer in one C++ call."""
+        pids = np.ascontiguousarray(page_ids, dtype=np.uint32)
+        count = int(pids.size)
+        if dst is None or dst.shape[0] < count or dst.shape[1] != self.page_bytes:
+            out = np.empty((count, self.page_bytes), dtype=np.uint8)
+        else:
+            out = dst[:count]
+        if count == 0:
+            return out
+        rc = self._lib.mflashkv_gather_copy_sync(
+            self._handle,
+            layer_slot,
+            pids.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)),
+            count,
+            out.ctypes.data_as(ctypes.c_void_p),
+        )
+        if rc != 0:
+            raise RuntimeError(
+                f"mflashkv_gather_copy_sync failed rc={rc} (count={count}, cap={self.cache_capacity_pages})"
+            )
+        return out
+
     def read_file_async(
         self,
         fd: int,
@@ -308,6 +339,14 @@ class MFlashIOEngine:
             priority,
         )
         return int(ticket)
+
+    @property
+    def handle_ptr(self) -> int:
+        return int(self._handle)
+
+    @property
+    def has_evictions(self) -> bool:
+        return bool(self._lib.mflashkv_eviction_count(self._handle) > 0)
 
     def stats(self) -> MFlashStats:
         st = _MFlashKVStats()

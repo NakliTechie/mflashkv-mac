@@ -60,6 +60,8 @@ def run_mode(
     decode_steps: int = 16,
     prefill_chunk: int = 1024,
     kv_cache_pages: int = 16384,
+    page_bytes: int = 8192,
+    indexer_mode: str = "trained",
     on_case=None,
 ) -> dict:
     """Modes:
@@ -95,7 +97,7 @@ def run_mode(
         with MFlashIOEngine(
             kv_store_path=tmp_dir / "kv_store.bin",
             num_kv_layers=10,
-            page_bytes=8192,
+            page_bytes=page_bytes,
             cache_capacity_pages=kv_cache_pages,
             io_threads=8,
             use_metal_shared=True,
@@ -147,7 +149,11 @@ def run_mode(
                             del cache
                         else:
                             session = MFlashKVSession(
-                                model, eng, wired_cap_mb=0, enable_lookahead=True
+                                model,
+                                eng,
+                                wired_cap_mb=0,
+                                enable_lookahead=(indexer_mode == "trained"),
+                                indexer_mode=indexer_mode,
                             )
                             t_pre0 = time.perf_counter()
                             logits = None

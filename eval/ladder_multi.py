@@ -26,6 +26,8 @@ def main() -> int:
     p.add_argument("--modes", nargs="+", default=MODES)
     p.add_argument("--lengths", nargs="+", type=int, default=LENGTHS)
     p.add_argument("--kv-cache-pages", type=int, default=131072)
+    p.add_argument("--kv-dtype", choices=["bf16", "fp8"], default="bf16")
+    p.add_argument("--indexer", choices=["trained", "quest"], default="trained")
     p.add_argument("--decode-steps", type=int, default=16)
     p.add_argument("--model", type=str, default=str(DEFAULT_MODEL_DIR))
     p.add_argument("--index", type=str, default=str(DEFAULT_INDEX_PATH))
@@ -64,9 +66,11 @@ def main() -> int:
                 mode=mode,
                 lengths=rem_lengths,
                 model_dir=Path(args.model),
-                index_path=Path(args.index),
+                index_path=Path(args.index) if args.indexer == "trained" else None,
                 decode_steps=args.decode_steps,
                 kv_cache_pages=args.kv_cache_pages,
+                page_bytes=4096 if args.kv_dtype == "fp8" else 8192,
+                indexer_mode=args.indexer,
                 on_case=_record,
             )
 

@@ -14,6 +14,7 @@ dist/
 target/
 .build/
 *.egg-info/
+mflashkv/_cpp_ops*.so
 __pycache__/
 *.pyc
 .pytest_cache/
