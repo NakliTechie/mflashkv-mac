@@ -148,6 +148,10 @@ def _load_library(lib_path: Path | None = None) -> ctypes.CDLL:
     lib.mflashkv_eviction_count.argtypes = [vp]
     lib.mflashkv_eviction_count.restype = u64
 
+    if hasattr(lib, "mflashkv_thermal_state"):
+        lib.mflashkv_thermal_state.argtypes = []
+        lib.mflashkv_thermal_state.restype = ctypes.c_int
+
     lib.mflashkv_save_session_index.argtypes = [vp, ctypes.c_char_p]
     lib.mflashkv_save_session_index.restype = ctypes.c_int
 
@@ -397,6 +401,20 @@ class MFlashIOEngine:
     @property
     def handle_ptr(self) -> int:
         return int(self._handle)
+
+    @staticmethod
+    def thermal_state(lib_path: str | Path | None = None) -> str:
+        """Query macOS thermal state for NVMe QD pacing ('nominal'|'fair'|'serious'|'critical')."""
+        names = ("nominal", "fair", "serious", "critical")
+        try:
+            lib = _load_library(Path(lib_path) if lib_path is not None else None)
+            if hasattr(lib, "mflashkv_thermal_state"):
+                idx = int(lib.mflashkv_thermal_state())
+                if 0 <= idx < len(names):
+                    return names[idx]
+        except Exception:
+            pass
+        return "nominal"
 
     @property
     def has_evictions(self) -> bool:

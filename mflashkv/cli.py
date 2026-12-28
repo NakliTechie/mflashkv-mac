@@ -38,13 +38,14 @@ def _emit(payload: dict, as_json: bool) -> int:
 
 
 def cmd_status(args: argparse.Namespace) -> int:
-    from mflashkv.io_engine import _default_lib_path
+    from mflashkv.io_engine import MFlashIOEngine, _default_lib_path
 
     model_root = Path(args.model_dir) if getattr(args, "model_dir", None) else DEFAULT_MODEL_ROOT
     index_path = model_root / "weights" / "qwen4-index.safetensors"
     model_dir = model_root / "qwen4-35b-a3b-4bit"
     dylib_path = _default_lib_path()
     bench_bin = REPO_ROOT / "build" / "ssd_microbench"
+    thermal = MFlashIOEngine.thermal_state(dylib_path) if dylib_path.exists() else "unknown"
 
     model_shards = sorted(model_dir.glob("model-*.safetensors")) if model_dir.exists() else []
     missing = []
@@ -59,7 +60,8 @@ def cmd_status(args: argparse.Namespace) -> int:
     payload = {
         "verdict": verdict,
         "summary": "Ready" if verdict == "OK" else f"Missing: {', '.join(missing)}",
-        "io_backend": "pread(F_NOCACHE) -> MTLBuffer(storageModeShared)",
+        "io_backend": "pread(O_RDONLY+F_NOCACHE) -> MTLBuffer(storageModeShared)",
+        "thermal_state": thermal,
         "wired_cap_mb": 11264,
         "native_dylib": str(dylib_path),
         "native_dylib_exists": dylib_path.exists(),
@@ -159,6 +161,7 @@ def cmd_generate(args: argparse.Namespace) -> int:
             encrypt_pages=args.encrypt_kv,
             session_dir=args.session_dir,
             use_cpp_ops=not args.no_cpp_ops,
+            ram_budget_gb=args.ram_budget_gb,
         )
     except FileNotFoundError as exc:
         return _emit(
@@ -225,6 +228,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
             session_dir=args.session_dir,
             max_sessions=args.max_sessions,
             use_cpp_ops=not args.no_cpp_ops,
+            ram_budget_gb=args.ram_budget_gb,
         )
     except FileNotFoundError as exc:
         return _emit(
@@ -307,6 +311,7 @@ def main(argv: list[str] | None = None) -> int:
     p_gen.add_argument("--session-dir", default=None, help="Directory for persistent NVMe KV sessions across restarts")
     p_gen.add_argument("--session-id", default="default", help="Session ID for persistent KV prefix reuse")
     p_gen.add_argument("--no-cpp-ops", action="store_true", help="Disable C++20 MLX ops in GenericSSDKVCache (v0.3 Python fallback)")
+    p_gen.add_argument("--ram-budget-gb", type=float, default=0.0, help="Explicit Metal RAM + KV pool budget in GiB (0 = auto)")
     p_gen.add_argument("--json", action="store_true", help="Output JSON response with stats")
     p_gen.set_defaults(func=cmd_generate)
 
@@ -325,6 +330,7 @@ def main(argv: list[str] | None = None) -> int:
     p_srv.add_argument("--session-dir", default=None, help="Directory for persistent NVMe KV sessions across restarts")
     p_srv.add_argument("--max-sessions", type=int, default=4, help="Max concurrent in-RAM NVMe KV sessions before LRU disk swap")
     p_srv.add_argument("--no-cpp-ops", action="store_true", help="Disable C++20 MLX ops in GenericSSDKVCache (v0.3 Python fallback)")
+    p_srv.add_argument("--ram-budget-gb", type=float, default=0.0, help="Explicit Metal RAM + KV pool budget in GiB (0 = auto)")
     p_srv.add_argument("--json", action="store_true", help="Emit machine-readable JSON on startup errors")
     p_srv.set_defaults(func=cmd_serve)
 

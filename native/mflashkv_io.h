@@ -137,6 +137,8 @@ uint64_t mflashkv_read_file_async(
 
 void mflashkv_get_stats(MFlashKVEngine* eng, MFlashKVStats* out_stats);
 uint64_t mflashkv_eviction_count(MFlashKVEngine* eng);
+// Current host thermal state: 0=nominal, 1=fair, 2=serious (QD/2), 3=critical (QD=1).
+int mflashkv_thermal_state(void);
 
 // Atomic cold session persistence: fsync KV store + write/load block index atomically.
 int mflashkv_save_session_index(MFlashKVEngine* eng, const char* index_path);

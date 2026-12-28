@@ -655,6 +655,10 @@ uint64_t mflashkv_eviction_count(MFlashKVEngine* eng) {
     return eng ? eng->kv_evictions.load(std::memory_order_relaxed) : 0;
 }
 
+int mflashkv_thermal_state(void) {
+    return 0;
+}
+
 int mflashkv_save_session_index(MFlashKVEngine* eng, const char* index_path) {
     return mflashkv_detail::save_session_index_impl(eng, index_path, kHeaderMagic);
 }

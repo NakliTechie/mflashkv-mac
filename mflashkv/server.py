@@ -136,11 +136,21 @@ class MFlashRunner:
         session_dir: str | Path | None = None,
         max_sessions: int = 4,
         use_cpp_ops: bool = True,
+        ram_budget_gb: float = 0.0,
     ) -> None:
         self.model_spec = str(model_dir)
         self.model_dir = Path(model_dir)
         self.model_name = self.model_dir.name
         self.kv_dtype = kv_dtype
+        self.ram_budget_gb = max(0.0, float(ram_budget_gb))
+        if self.ram_budget_gb > 0.0:
+            budget_bytes = int(self.ram_budget_gb * 1024 * 1024 * 1024)
+            mx.set_memory_limit(budget_bytes)
+            mx.set_cache_limit(max(64 * 1024 * 1024, budget_bytes // 4))
+            budget_mb = int(self.ram_budget_gb * 1024)
+            kv_cache_mb = min(kv_cache_mb, max(128, int(budget_mb * 0.35)))
+            if wired_cap_mb == 0 or wired_cap_mb > budget_mb:
+                wired_cap_mb = budget_mb
         self.kv_cache_mb = kv_cache_mb
         self.indexer_mode = indexer_mode
         self.prefill_chunk = prefill_chunk
