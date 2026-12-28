@@ -107,17 +107,17 @@ def test_multiturn_prefix_reuse_and_trim(tmp: Path) -> dict:
         srv = make_openai_server(runner, host="127.0.0.1", port=0)
         port = srv.server_address[1]
         th = threading.Thread(target=srv.serve_forever, daemon=True)
+        runner._session_dir = tmp
         th.start()
         try:
-            idx_out = tmp / "saved.idx"
             req_save = urllib.request.Request(
                 f"http://127.0.0.1:{port}/v1/sessions/save",
-                data=json.dumps({"index_path": str(idx_out)}).encode(),
+                data=b"{}",
                 headers={"Content-Type": "application/json"},
             )
             with urllib.request.urlopen(req_save) as r:
                 save_res = json.loads(r.read().decode())
-            assert save_res["saved"] is True and idx_out.exists()
+            assert save_res["saved"] is True and Path(save_res["index_path"]).exists()
 
             req_rst = urllib.request.Request(
                 f"http://127.0.0.1:{port}/v1/sessions/reset",
