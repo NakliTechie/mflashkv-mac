@@ -208,7 +208,72 @@ def test_batch_d_cli_manifest_and_startup_validation() -> None:
         assert payload["verdict"] == "INDETERMINATE" and "remedy" in payload
 
 
+def test_batch_g_shared_prefix_fork_and_telemetry() -> None:
+    """Verify APFS CoW fork_session + hierarchical level 0 -> 1 -> 2 prefix-hit telemetry."""
+    mx.random.seed(99)
+    model = _MiniModel()
+    mx.eval(model.parameters())
+    with tempfile.TemporaryDirectory(prefix="mflashkv_fork_") as td:
+        sdir = Path(td) / "sessions"
+        r = _runner(model, sdir, max_sessions=4)
+        srv = make_openai_server(r, host="127.0.0.1", port=0)
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            base = f"http://127.0.0.1:{port}"
+            shared_sys = "SHARED_SYSTEM_CONTEXT_BLOCK_" * 6
+
+            # Level 0: coordinator prefills shared prefix
+            c0, r0 = _post(f"{base}/v1/chat/completions", json.dumps({
+                "messages": [{"role": "user", "content": shared_sys}],
+                "max_tokens": 2,
+                "session_id": "coord_l0",
+                "agent_level": 0,
+            }).encode())
+            assert c0 == 200 and r0["mflashkv_stats"]["agent_level"] == 0
+
+            # Level 1: fork via /v1/sessions/fork and extend with worker suffix
+            cf, rf = _post(f"{base}/v1/sessions/fork", json.dumps({
+                "source_session_id": "coord_l0",
+                "target_session_id": "worker_l1",
+                "agent_level": 1,
+            }).encode())
+            assert cf == 200 and rf["forked"] is True and rf["cached_tokens"] > 0
+
+            c1, r1 = _post(f"{base}/v1/chat/completions", json.dumps({
+                "messages": [{"role": "user", "content": shared_sys + "TASK_A"}],
+                "max_tokens": 2,
+                "session_id": "worker_l1",
+                "agent_level": 1,
+            }).encode())
+            assert c1 == 200 and r1["mflashkv_stats"]["cached_prefix_tokens"] > 100
+            assert r1["mflashkv_stats"]["prefix_hit_rate"] > 0.8
+
+            # Level 2: implicit fork_from on /v1/chat/completions
+            c2, r2 = _post(f"{base}/v1/chat/completions", json.dumps({
+                "messages": [{"role": "user", "content": shared_sys + "TASK_A_SUB"}],
+                "max_tokens": 2,
+                "session_id": "sub_l2",
+                "fork_from": "worker_l1",
+                "agent_level": 2,
+            }).encode())
+            assert c2 == 200 and r2["mflashkv_stats"]["cached_prefix_tokens"] > 100
+            assert r2["mflashkv_stats"]["agent_level"] == 2
+
+            with urllib.request.urlopen(f"{base}/v1/sessions") as resp:
+                sdata = json.loads(resp.read().decode())
+            telem = sdata["prefix_telemetry"]
+            assert "0" in telem and "1" in telem and "2" in telem
+            assert telem["1"]["hit_rate"] > 0.8 and telem["2"]["hit_rate"] > 0.8
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            r.close()
+
+
 if __name__ == "__main__":
     test_batch_a_security_and_session_hardening()
     test_batch_d_cli_manifest_and_startup_validation()
-    print("PASS: test_autopilot_hardening (Batch A + Batch D)")
+    test_batch_g_shared_prefix_fork_and_telemetry()
+    print("PASS: test_autopilot_hardening (Batch A + Batch D + Batch G)")

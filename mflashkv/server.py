@@ -15,11 +15,14 @@ Supports:
 
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import json
 import logging
+import os
 import re
 import shutil
+import sys
 import tempfile
 import threading
 import time
@@ -72,6 +75,20 @@ def _validate_sid(sid: str | None, allow_all: bool = False) -> str:
             "Invalid session_id: must be 1-64 characters matching [A-Za-z0-9_-]."
         )
     return s
+
+
+def _clone_file_cow(src: Path, dst: Path) -> bool:
+    """APFS O(1) copy-on-write clone on macOS (clonefile), with portable copy2 fallback."""
+    dst.unlink(missing_ok=True)
+    if sys.platform == "darwin":
+        try:
+            libc = ctypes.CDLL(None)
+            if libc.clonefile(os.fsencode(src), os.fsencode(dst), ctypes.c_uint32(0)) == 0:
+                return True
+        except Exception:
+            pass
+    shutil.copy2(src, dst)
+    return False
 
 
 @dataclass
@@ -176,6 +193,7 @@ class MFlashRunner:
 
         self._lock = threading.Lock()
         self._sessions: OrderedDict[str, _SessionSlot] = OrderedDict()
+        self._level_telemetry: dict[int, dict[str, int]] = {}
 
         self.is_qwen4 = _detect_is_qwen4(self.model_spec, self.model_dir)
 
@@ -302,6 +320,7 @@ class MFlashRunner:
         r.load_s = 0.01
         r._lock = threading.Lock()
         r._sessions = OrderedDict()
+        r._level_telemetry = {}
         if session_dir is not None:
             r._session_dir = Path(session_dir)
             r._session_dir.mkdir(parents=True, exist_ok=True)
@@ -525,6 +544,77 @@ class MFlashRunner:
             return restored
         return None
 
+    def _record_prefix_telemetry(self, agent_level: int, prompt_tokens: int, cached_prefix: int) -> float:
+        lvl = max(0, int(agent_level))
+        bucket = self._level_telemetry.setdefault(
+            lvl, {"requests": 0, "prompt_tokens": 0, "cached_prefix_tokens": 0}
+        )
+        bucket["requests"] += 1
+        bucket["prompt_tokens"] += int(prompt_tokens)
+        bucket["cached_prefix_tokens"] += int(cached_prefix)
+        return round(cached_prefix / max(prompt_tokens, 1), 4)
+
+    def prefix_telemetry(self) -> dict[str, dict[str, Any]]:
+        """Per-agent-level prefix hit-rate telemetry (cached_tokens / prompt_tokens)."""
+        out: dict[str, dict[str, Any]] = {}
+        for lvl in sorted(self._level_telemetry):
+            b = self._level_telemetry[lvl]
+            out[str(lvl)] = {
+                "requests": b["requests"],
+                "prompt_tokens": b["prompt_tokens"],
+                "cached_prefix_tokens": b["cached_prefix_tokens"],
+                "hit_rate": round(b["cached_prefix_tokens"] / max(b["prompt_tokens"], 1), 4),
+            }
+        return out
+
+    def fork_session(
+        self,
+        source_session_id: str,
+        target_session_id: str,
+        agent_level: int = 1,
+    ) -> dict[str, Any]:
+        """Fork a persisted prefix session into target_session_id using O(1) APFS clonefile CoW."""
+        if self._session_dir is None or self.is_qwen4 or self.encrypt_pages:
+            raise RuntimeError(
+                "fork_session requires --session-dir on a generic mlx-lm model without --encrypt-kv."
+            )
+        src_sid = _validate_sid(source_session_id)
+        dst_sid = _validate_sid(target_session_id)
+        if src_sid == dst_sid:
+            raise ValueError("source_session_id and target_session_id must differ.")
+
+        src_slot = self._sessions.get(src_sid)
+        if src_slot is not None:
+            self._persist_slot_to_disk(src_slot)
+        src_kv, src_idx, src_meta, src_sc = self._session_paths(src_sid)
+        if not (src_kv.exists() and src_idx.exists() and src_meta.exists() and src_sc.exists()):
+            raise RuntimeError(f"Source session '{src_sid}' has no persisted prefix on disk.")
+
+        # Reset any existing target session before cloning
+        if dst_sid in self._sessions:
+            self._close_slot(self._sessions.pop(dst_sid), remove_files=True)
+        dst_kv, dst_idx, dst_meta, dst_sc = self._session_paths(dst_sid)
+        cow_used = _clone_file_cow(src_kv, dst_kv)
+        shutil.copy2(src_idx, dst_idx)
+        shutil.copy2(src_sc, dst_sc)
+        meta = json.loads(src_meta.read_text(encoding="utf-8"))
+        meta["session_id"] = dst_sid
+        meta["forked_from"] = src_sid
+        meta["agent_level"] = max(0, int(agent_level))
+        meta["kv_path"] = str(dst_kv)
+        meta["saved_at"] = time.time()
+        tmp_meta = dst_meta.with_suffix(".meta.tmp")
+        tmp_meta.write_text(json.dumps(meta), encoding="utf-8")
+        tmp_meta.replace(dst_meta)
+        return {
+            "forked": True,
+            "source_session_id": src_sid,
+            "target_session_id": dst_sid,
+            "agent_level": meta["agent_level"],
+            "cached_tokens": len(meta.get("tokens", [])),
+            "apfs_cow_clone": cow_used,
+        }
+
     def list_sessions(self) -> list[dict[str, Any]]:
         """List active in-RAM sessions plus persisted on-disk sessions."""
         out: dict[str, dict[str, Any]] = {}
@@ -640,10 +730,16 @@ class MFlashRunner:
         temperature: float = 0.0,
         reuse_session: bool = True,
         session_id: str = "default",
+        fork_from: str | None = None,
+        agent_level: int = 0,
     ) -> Iterator[tuple[str, dict[str, Any] | None]]:
         """Yield (text_delta, None) per step, then ("", final_stats) on completion."""
         sid = _validate_sid(session_id)
         with self._lock:
+            if fork_from is not None and sid not in self._sessions:
+                dst_meta = self._session_paths(sid)[2]
+                if not dst_meta.exists():
+                    self.fork_session(fork_from, sid, agent_level=agent_level)
             prompt_ids = self._encode(prompt)
             n_prompt = len(prompt_ids)
             if max_tokens <= 0:
@@ -880,11 +976,14 @@ class MFlashRunner:
 
             prefilled_new = n_prompt - cached_prefix
             decoded_after_first = max(0, len(generated) - 1)
+            hit_rate = self._record_prefix_telemetry(agent_level, n_prompt, cached_prefix)
             stats = {
                 "session_id": sid,
+                "agent_level": max(0, int(agent_level)),
                 "restored_from_disk": restored_from_disk,
                 "prompt_tokens": n_prompt,
                 "cached_prefix_tokens": cached_prefix,
+                "prefix_hit_rate": hit_rate,
                 "prefilled_new_tokens": prefilled_new,
                 "completion_tokens": len(generated),
                 "ttft_s": round(ttft_s, 3),
@@ -901,6 +1000,8 @@ class MFlashRunner:
         temperature: float = 0.0,
         reuse_session: bool = True,
         session_id: str = "default",
+        fork_from: str | None = None,
+        agent_level: int = 0,
     ) -> tuple[str, dict[str, Any]]:
         chunks: list[str] = []
         final_stats: dict[str, Any] = {}
@@ -910,6 +1011,8 @@ class MFlashRunner:
             temperature=temperature,
             reuse_session=reuse_session,
             session_id=session_id,
+            fork_from=fork_from,
+            agent_level=agent_level,
         ):
             if delta:
                 chunks.append(delta)
@@ -953,7 +1056,11 @@ def make_openai_server(
             elif self.path == "/v1/sessions":
                 with runner._lock:
                     sess = runner.list_sessions()
-                self._send_json(200, {"sessions": sess, "max_sessions": runner.max_sessions})
+                    telem = runner.prefix_telemetry()
+                self._send_json(
+                    200,
+                    {"sessions": sess, "max_sessions": runner.max_sessions, "prefix_telemetry": telem},
+                )
             elif self.path == "/v1/models":
                 self._send_json(
                     200,
@@ -1018,6 +1125,20 @@ def make_openai_server(
                     self._send_json(400, {"error": str(exc)})
                 return
 
+            if self.path == "/v1/sessions/fork":
+                try:
+                    src = payload.get("source_session_id")
+                    dst = payload.get("target_session_id")
+                    if not src or not dst:
+                        raise ValueError("source_session_id and target_session_id are required.")
+                    lvl = int(payload.get("agent_level", 1))
+                    with runner._lock:
+                        res = runner.fork_session(src, dst, agent_level=lvl)
+                    self._send_json(200, res)
+                except Exception as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
             if self.path != "/v1/chat/completions":
                 self._send_json(404, {"error": f"Unknown endpoint {self.path}"})
                 return
@@ -1033,6 +1154,8 @@ def make_openai_server(
                     raise ValueError("temperature must be >= 0")
                 stream = bool(payload.get("stream", False))
                 reuse_session = bool(payload.get("reuse_session", True))
+                fork_from = payload.get("fork_from")
+                agent_level = int(payload.get("agent_level", 0))
             except (TypeError, ValueError) as exc:
                 self._send_json(400, {"error": str(exc)})
                 return
@@ -1049,6 +1172,8 @@ def make_openai_server(
                         temperature=temperature,
                         reuse_session=reuse_session,
                         session_id=sid,
+                        fork_from=fork_from,
+                        agent_level=agent_level,
                     )
                 except Exception as exc:
                     self._send_json(500, {"error": str(exc)})
