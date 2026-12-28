@@ -252,7 +252,11 @@ struct MFlashKVEngine {
         while (cur != -1) {
             if (slots[cur].pin_count == 0) {
                 if (slots[cur].valid) {
-                    key_to_slot.erase(slots[cur].key);
+                    auto it = key_to_slot.find(slots[cur].key);
+                    if (it != key_to_slot.end() && it->second == cur) {
+                        key_to_slot.erase(it);
+                    }
+                    slots[cur].valid = false;
                     kv_evictions.fetch_add(1, std::memory_order_relaxed);
                 }
                 lru_detach(cur);
@@ -508,6 +512,7 @@ int mflashkv_put_pages(
                     eng->lru_push_front(slot);
                 } else {
                     eng->key_to_slot.erase(it);
+                    eng->slots[existing].valid = false;
                     slot = eng->alloc_or_evict_slot();
                     if (slot >= 0) {
                         eng->slots[slot].key = key;
@@ -866,30 +871,51 @@ int mflashkv_load_session_index(MFlashKVEngine* eng, const char* index_path) {
     int fd = ::open(index_path, O_RDONLY);
     if (fd < 0) return -2;
 
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 || st.st_size < static_cast<off_t>(sizeof(uint32_t) * 2)) {
+        ::close(fd);
+        return -3;
+    }
+    const uint64_t file_size = static_cast<uint64_t>(st.st_size);
+    uint64_t remaining = file_size;
+
     uint32_t hdr[2] = {0, 0};
     if (::read(fd, hdr, sizeof(hdr)) != static_cast<ssize_t>(sizeof(hdr)) ||
         hdr[0] != kHeaderMagic || hdr[1] != eng->cfg.num_kv_layers) {
         ::close(fd);
         return -3;
     }
-    std::lock_guard<std::mutex> lk(eng->index_mu);
-    eng->block_index.resize(hdr[1]);
+    remaining -= sizeof(hdr);
+
+    std::vector<std::vector<MFlashBlockIndexEntry>> parsed(hdr[1]);
     for (uint32_t l = 0; l < hdr[1]; ++l) {
+        if (remaining < sizeof(uint32_t)) {
+            ::close(fd);
+            return -4;
+        }
         uint32_t n = 0;
         if (::read(fd, &n, sizeof(n)) != static_cast<ssize_t>(sizeof(n))) {
             ::close(fd);
             return -4;
         }
-        eng->block_index[l].resize(n);
+        remaining -= sizeof(n);
+        uint64_t bytes = static_cast<uint64_t>(n) * sizeof(MFlashBlockIndexEntry);
+        if (bytes > remaining) {
+            ::close(fd);
+            return -5;
+        }
+        parsed[l].resize(n);
         if (n > 0) {
-            size_t bytes = static_cast<size_t>(n) * sizeof(MFlashBlockIndexEntry);
-            if (::read(fd, eng->block_index[l].data(), bytes) != static_cast<ssize_t>(bytes)) {
+            if (::read(fd, parsed[l].data(), static_cast<size_t>(bytes)) != static_cast<ssize_t>(bytes)) {
                 ::close(fd);
                 return -5;
             }
+            remaining -= bytes;
         }
     }
     ::close(fd);
+    std::lock_guard<std::mutex> lk(eng->index_mu);
+    eng->block_index.swap(parsed);
     return 0;
 }
 

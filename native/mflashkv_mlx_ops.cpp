@@ -288,6 +288,12 @@ class MFlashKVGatherDecode : public mx::Primitive {
                 mflashkv_unpin_slots(engine, slots.data(), static_cast<uint32_t>(slots.size()));
                 throw std::runtime_error("mflashkv_gather_kv_sync failed inside MFlashKVGatherDecode");
             }
+            for (int32_t s : slots) {
+                if (s < 0) {
+                    mflashkv_unpin_slots(engine, slots.data(), static_cast<uint32_t>(slots.size()));
+                    throw std::runtime_error("MFlashKVGatherDecode: LRU cache exhausted (all slots pinned)");
+                }
+            }
 
             const uint8_t* pool_ptr = static_cast<const uint8_t*>(mflashkv_cache_pool_ptr(engine));
 
@@ -659,9 +665,17 @@ mx::array put_pages_kv(
     k_bf.eval();
     v_bf.eval();
 
+    if (tokens_per_page <= 0 || k_bf.ndim() != 3 || v_bf.ndim() != 3 || k_bf.shape() != v_bf.shape()) {
+        throw std::invalid_argument("put_pages_kv: k_tok and v_tok must be 3D with identical shape and tokens_per_page > 0");
+    }
     const int total_toks = k_bf.shape(0);
     const int n_kv_heads = k_bf.shape(1);
     const int head_dim = k_bf.shape(2);
+    const size_t elem_b = use_bf16_pages ? 2u : 1u;
+    const size_t raw_pb = static_cast<size_t>(tokens_per_page) * 2u * n_kv_heads * head_dim * elem_b;
+    if (raw_pb > page_bytes) {
+        throw std::invalid_argument("put_pages_kv: raw_page_bytes exceeds page_bytes");
+    }
     const int n_pages = total_toks / tokens_per_page;
     if (n_pages <= 0) {
         return mx::zeros({0, 2, n_kv_heads}, mx::float32);
@@ -746,8 +760,16 @@ mx::array put_mla_pages(
     mx::array lat_bf = mx::contiguous(mx::astype(lat_tok, mx::bfloat16, cpu_stream), false, cpu_stream);
     lat_bf.eval();
 
+    if (tokens_per_page <= 0 || lat_bf.ndim() != 2) {
+        throw std::invalid_argument("put_mla_pages: lat_tok must be 2D and tokens_per_page > 0");
+    }
     const int total_toks = lat_bf.shape(0);
     const int latent_dim = lat_bf.shape(1);
+    const size_t elem_b = use_bf16_pages ? 2u : 1u;
+    const size_t raw_pb = static_cast<size_t>(tokens_per_page) * latent_dim * elem_b;
+    if (raw_pb > page_bytes) {
+        throw std::invalid_argument("put_mla_pages: raw_page_bytes exceeds page_bytes");
+    }
     const int n_pages = total_toks / tokens_per_page;
     if (n_pages <= 0) {
         return mx::zeros({0}, mx::float32);
