@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mlx-nvme"
-version = "0.4.0"
+version = "0.4.1"
 description = "Unified NVMe SSD streaming runtime for Apple Silicon MLX models: paged KV caches (GQA & MLA), cold MoE experts, and PLE tables."
 readme = "README.md"
 license = "Apache-2.0"
