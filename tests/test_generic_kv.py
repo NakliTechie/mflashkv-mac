@@ -15,10 +15,10 @@ import numpy as np
 from mlx_lm.models import llama
 from mlx_lm.models.cache import make_prompt_cache
 
-from mflashkv.generic_kv import make_ssd_prompt_cache
+from mflashkv.generic_kv import attach_quest_hooks, make_ssd_prompt_cache
 
 
-def test_generic_llama_parity_and_sparse_quest(tmp: Path) -> dict:
+def test_generic_llama_parity_and_sparse_quest(tmp_path: Path) -> dict:
     """Verify drop-in GenericSSDKVCache on an unmodified mlx-lm Llama model."""
     args = llama.ModelArgs(
         model_type="llama",
@@ -53,7 +53,7 @@ def test_generic_llama_parity_and_sparse_quest(tmp: Path) -> dict:
 
     # 2. Drop-in GenericSSDKVCache (BF16 dense exact parity, ZERO model edits!)
     bf16_caches, bf16_eng = make_ssd_prompt_cache(
-        model, tmp / "llama_bf16.kv", cache_capacity_mb=16, kv_dtype="bf16", token_budget=2048
+        model, tmp_path / "llama_bf16.kv", cache_capacity_mb=16, kv_dtype="bf16", token_budget=2048
     )
     try:
         l_bf16 = model(mx.array(prompt), cache=bf16_caches)
@@ -74,23 +74,21 @@ def test_generic_llama_parity_and_sparse_quest(tmp: Path) -> dict:
     finally:
         bf16_eng.close()
 
-    # 3. Drop-in GenericSSDKVCache (4 KiB Scaled FP8 + Quest sparse decode over budget)
+    # 3. Drop-in GenericSSDKVCache (4 KiB Scaled FP8 + real attach_quest_hooks sparse decode)
     fp8_caches, fp8_eng = make_ssd_prompt_cache(
-        model, tmp / "llama_fp8.kv", cache_capacity_mb=16, kv_dtype="fp8", token_budget=64
+        model, tmp_path / "llama_fp8.kv", cache_capacity_mb=16, kv_dtype="fp8", token_budget=64
     )
     try:
+        attach_quest_hooks(model, fp8_caches)
         l_fp8 = model(mx.array(prompt), cache=fp8_caches)
         mx.eval(l_fp8)
         fp8_toks = [int(mx.argmax(l_fp8[:, -1, :], axis=-1).item())]
         for _ in range(n_gen - 1):
-            # Attach dummy query to exercise Quest sparse gather path on S==1 decode
-            q_dummy = mx.random.normal((1, 8, 1, 64), dtype=mx.bfloat16)
-            for c in fp8_caches:
-                c.set_query(q_dummy)
             l_fp8 = model(mx.array([[fp8_toks[-1]]], dtype=mx.int32), cache=fp8_caches)
             mx.eval(l_fp8)
             fp8_toks.append(int(mx.argmax(l_fp8[:, -1, :], axis=-1).item()))
         assert mx.all(mx.isfinite(l_fp8)).item()
+        assert all(c.quest.n_pages > 0 for c in fp8_caches), "Quest indexer was not populated via attach_quest_hooks"
         fp8_stats = fp8_eng.stats()
         assert fp8_stats.kv_bytes_written > 0
     finally:

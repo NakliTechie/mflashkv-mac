@@ -58,8 +58,8 @@ def _make_tiny_llama_runner(tmp: Path) -> MFlashRunner:
     )
 
 
-def test_multiturn_prefix_reuse_and_trim(tmp: Path) -> dict:
-    runner = _make_tiny_llama_runner(tmp)
+def test_multiturn_prefix_reuse_and_trim(tmp_path: Path) -> dict:
+    runner = _make_tiny_llama_runner(tmp_path)
     try:
         # Turn 1: cold prefill
         p1 = "user: explain nvme kv paging on apple silicon metal\nassistant:"
@@ -90,7 +90,7 @@ def test_multiturn_prefix_reuse_and_trim(tmp: Path) -> dict:
         srv = make_openai_server(runner, host="127.0.0.1", port=0)
         port = srv.server_address[1]
         th = threading.Thread(target=srv.serve_forever, daemon=True)
-        runner._session_dir = tmp
+        runner._session_dir = tmp_path
         th.start()
         try:
             req_save = urllib.request.Request(

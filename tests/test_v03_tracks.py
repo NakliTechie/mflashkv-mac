@@ -37,7 +37,7 @@ class _DummyTokenizer:
         return "".join(chr(65 + (i % 26)) for i in ids)
 
 
-def test_track1_openai_server(tmp: Path) -> dict:
+def test_track1_openai_server(tmp_path: Path) -> dict:
     """Verify MFlashRunner + OpenAI HTTP server (non-streaming + SSE streaming) on tiny Llama."""
     args = llama.ModelArgs(
         model_type="llama",
@@ -62,7 +62,7 @@ def test_track1_openai_server(tmp: Path) -> dict:
         model_name="tiny-llama-test",
         kv_dtype="fp8",
         prefill_chunk=64,
-        work_dir=tmp / "srv_work",
+        work_dir=tmp_path / "srv_work",
         eos_ids={2},
     )
 
@@ -131,42 +131,50 @@ def test_track3_ema_vs_lru_eviction() -> dict:
             chosen = rng.choice(num_experts, size=top_k, replace=False, p=base_probs).tolist()
         trace.append(chosen)
 
-    def _sim(policy: str) -> float:
-        lru: OrderedDict[int, int] = OrderedDict()
-        ema_fast = np.zeros(num_experts, dtype=np.float32)
-        ema_slow = np.zeros(num_experts, dtype=np.float32)
+    from mflashkv.expert_ssd import LayerExpertStore
+
+    class _StubInfo:
+        shape = (num_experts, 1, 1)
+
+    class _StubShardIndex:
+        def has(self, k: str) -> bool:
+            return k.endswith("gate_proj.weight")
+
+        def get(self, k: str):
+            return _StubInfo() if k.endswith("gate_proj.weight") else None
+
+    def _run_store(policy: str) -> float:
+        store = LayerExpertStore(
+            layer_idx=0,
+            shard_index=_StubShardIndex(),  # type: ignore[arg-type]
+            engine=None,  # type: ignore[arg-type]
+            max_resident_experts=cap,
+            eviction_policy=policy,
+        )
         hits = total = 0
         for eids in trace:
             protected = set(eids)
-            ema_fast *= 0.85
-            ema_slow *= 0.985
-            for e in eids:
-                ema_fast[e] += 0.15
-                ema_slow[e] += 0.015
+            if store._tracker is not None:
+                store._tracker.record_active(eids)
+            else:
+                store._ema_fast *= 0.85
+                store._ema_slow *= 0.985
+                for e in eids:
+                    store._ema_fast[e] += 0.15
+                    store._ema_slow[e] += 0.015
             for e in eids:
                 total += 1
-                if e in lru:
-                    lru.move_to_end(e)
+                if e in store._lru:
+                    store._lru.move_to_end(e)
                     hits += 1
                 else:
-                    if len(lru) >= cap:
-                        if policy == "ema":
-                            victim = min(
-                                (k for k in lru if k not in protected),
-                                key=lambda k: 0.4 * float(ema_fast[k]) + 0.6 * float(ema_slow[k]),
-                            )
-                            lru.pop(victim)
-                        else:
-                            for k in list(lru.keys()):
-                                if k not in protected:
-                                    lru.pop(k)
-                                    break
-                    lru[e] = 1
+                    slot = store._free_slots.pop() if store._free_slots else store._evict_one(protected)
+                    store._lru[e] = slot
         return hits / total
 
-    lru_hit = _sim("lru")
-    ema_hit = _sim("ema")
-    assert ema_hit > lru_hit, f"Expected EMA ({ema_hit:.4f}) > LRU ({lru_hit:.4f})"
+    lru_hit = _run_store("lru")
+    ema_hit = _run_store("ema")
+    assert ema_hit > lru_hit, f"Expected real LayerExpertStore EMA ({ema_hit:.4f}) > LRU ({lru_hit:.4f})"
     return {
         "lru_hit_rate": round(lru_hit * 100, 2),
         "ema_hit_rate": round(ema_hit * 100, 2),
@@ -174,10 +182,10 @@ def test_track3_ema_vs_lru_eviction() -> dict:
     }
 
 
-def test_track4_aes256_and_session_resume(tmp: Path) -> dict:
+def test_track4_aes256_and_session_resume(tmp_path: Path) -> dict:
     """Verify AES-256-CTR page encryption on disk, exact decryption, and atomic session save/resume."""
     # 1. Encrypted KV store test
-    enc_path = tmp / "encrypted.kv"
+    enc_path = tmp_path / "encrypted.kv"
     marker = b"MFLASHKV_SECRET_KV_PAYLOAD_2026!"
     plain_pages = np.frombuffer(marker * (4096 // len(marker)), dtype=np.uint8).reshape(1, 4096)
     pages_batch = np.repeat(plain_pages, 32, axis=0).copy()
@@ -205,8 +213,8 @@ def test_track4_aes256_and_session_resume(tmp: Path) -> dict:
         assert np.array_equal(got[1], pages_batch[3]), "Decrypted page 3 mismatch!"
 
     # 2. Atomic session save / resume test
-    sess_kv = tmp / "session.kv"
-    sess_idx = tmp / "session.idx"
+    sess_kv = tmp_path / "session.kv"
+    sess_idx = tmp_path / "session.idx"
     with MFlashIOEngine(
         kv_store_path=sess_kv,
         num_kv_layers=2,
@@ -242,16 +250,16 @@ def test_track4_aes256_and_session_resume(tmp: Path) -> dict:
     }
 
 
-def test_track5_linux_backend_syntax() -> dict:
-    """Verify native/mflashkv_io_linux.cpp compiles cleanly (syntax + ABI check against mflashkv_io.h)."""
+def test_track5_linux_portable_fallback_syntax() -> dict:
+    """Verify native/mflashkv_io_linux.cpp portable-fallback path compiles cleanly on macOS."""
     root = Path(__file__).resolve().parent.parent
     proc = subprocess.run(
         ["clang++", "-std=c++20", "-fsyntax-only", f"-I{root / 'native'}", str(root / "native" / "mflashkv_io_linux.cpp")],
         capture_output=True,
         text=True,
     )
-    assert proc.returncode == 0, f"Linux backend syntax check failed:\n{proc.stderr}"
-    return {"linux_cpp_syntax_ok": True}
+    assert proc.returncode == 0, f"Linux portable-fallback syntax check failed:\n{proc.stderr}"
+    return {"linux_cpp_portable_fallback_syntax_ok": True}
 
 
 def main() -> None:
@@ -261,7 +269,7 @@ def main() -> None:
             "track1_openai_server": test_track1_openai_server(tmp),
             "track3_ema_vs_lru": test_track3_ema_vs_lru_eviction(),
             "track4_aes256_and_session_resume": test_track4_aes256_and_session_resume(tmp),
-            "track5_linux_backend_syntax": test_track5_linux_backend_syntax(),
+            "track5_linux_portable_fallback_syntax": test_track5_linux_portable_fallback_syntax(),
         }
         print(json.dumps(out, indent=2))
     finally:

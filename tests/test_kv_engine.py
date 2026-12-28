@@ -36,9 +36,9 @@ MODEL_DIR = _DEFAULT_ROOT / "qwen4-35b-a3b-4bit"
 INDEX_PATH = _DEFAULT_ROOT / "weights" / "qwen4-index.safetensors"
 
 
-def test_l0_l1_l2_engine(tmp_dir: Path) -> dict:
+def test_l0_l1_l2_engine(tmp_path: Path) -> dict:
     """Verify 4 KiB APFS store, 128 B block index, LRU eviction + pinning, and async prefetch."""
-    store_path = tmp_dir / "kv_store.bin"
+    store_path = tmp_path / "kv_store.bin"
     # Small 32-page LRU pool so 200 written pages force heavy LRU evictions and cold SSD reads
     with MFlashIOEngine(
         kv_store_path=store_path,
@@ -80,7 +80,7 @@ def test_l0_l1_l2_engine(tmp_dir: Path) -> dict:
         assert np.array_equal(gathered, expected), "Cold SSD KV page mismatch after LRU eviction!"
 
         # Verify raw async file read (priority=0 normal for experts, priority=1 high for PLE)
-        exp_path = tmp_dir / "mock_expert.bin"
+        exp_path = tmp_path / "mock_expert.bin"
         exp_data = rng.integers(0, 256, size=(2 * 1024 * 1024,), dtype=np.uint8)
         exp_path.write_bytes(exp_data.tobytes())
         fd = os.open(str(exp_path), os.O_RDONLY)
@@ -115,9 +115,9 @@ def test_l0_l1_l2_engine(tmp_dir: Path) -> dict:
         }
 
 
-def test_ssd_paged_kv_cache_parity(tmp_dir: Path) -> dict:
+def test_ssd_paged_kv_cache_parity(tmp_path: Path) -> dict:
     """Verify SSDPagedKVCache FP8 pack/unpack + partial tail + sparse page gather parity."""
-    store_path = tmp_dir / "kv_parity.bin"
+    store_path = tmp_path / "kv_parity.bin"
     with MFlashIOEngine(
         kv_store_path=store_path,
         num_kv_layers=10,
@@ -170,7 +170,9 @@ def test_ssd_paged_kv_cache_parity(tmp_dir: Path) -> dict:
 
 
 def test_cli_contract() -> dict:
-    """Verify mflashkv status --json adheres to §0 Agent Contract."""
+    """Verify mlx-nvme status --json adheres to §0 Agent Contract and exact verdict exit codes."""
+    from mflashkv.cli import VERDICT_EXIT
+
     proc = subprocess.run(
         [sys.executable, "-m", "mflashkv.cli", "status", "--json"],
         cwd=str(REPO_ROOT),
@@ -178,14 +180,10 @@ def test_cli_contract() -> dict:
         text=True,
     )
     data = json.loads(proc.stdout)
-    assert data["verdict"] in {
-        "OK",
-        "PARITY_FAIL",
-        "OOM_CAP_BREACH",
-        "IO_STALL",
-        "MODEL_MISSING",
-        "INDETERMINATE",
-    }
+    assert data["verdict"] in VERDICT_EXIT
+    assert proc.returncode == VERDICT_EXIT[data["verdict"]], (
+        f"Exit code {proc.returncode} != VERDICT_EXIT[{data['verdict']!r}]={VERDICT_EXIT[data['verdict']]}"
+    )
     assert data["native_dylib_exists"] is True
     return {"passed": True, "cli_verdict": data["verdict"], "shards": data["model_shards_present"]}
 

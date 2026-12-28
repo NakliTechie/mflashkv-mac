@@ -181,8 +181,45 @@ def test_mla_ssd_kv_cache() -> None:
                 out3, _ = caches[0].update_and_fetch(extra, None)
                 mx.eval(out3)
                 assert out3.shape == (1, 1, 22, latent_dim)
+                ref_trimmed = mx.concatenate([ref[:, :, :20, :], extra], axis=2)
+                mx.eval(ref_trimmed)
+                trim_err = float(mx.max(mx.abs(out3.astype(mx.float32) - ref_trimmed.astype(mx.float32))).item())
+                if kv_dtype == "bf16":
+                    assert trim_err == 0.0, f"MLA BF16 post-trim value mismatch: {trim_err}"
+                else:
+                    assert trim_err < 0.25, f"MLA FP8 post-trim value err too high: {trim_err}"
+
+                # Cold-restart export_state / restore_state value parity
+                saved_state = caches[0].export_state()
+                idx_path = Path(td) / f"mla_{kv_dtype}.idx"
+                eng.save_session_index(idx_path)
             finally:
                 eng.close()
+
+            caches2, eng2 = make_mla_ssd_prompt_cache(
+                n_layers=2,
+                latent_dim=latent_dim,
+                kv_store_path=kv_path,
+                cache_capacity_mb=16,
+                kv_dtype=kv_dtype,
+                use_cpp_ops=True,
+                open_existing=True,
+            )
+            try:
+                eng2.load_session_index(idx_path)
+                caches2[0].restore_state(saved_state)
+                extra2 = mx.random.normal((1, 1, 1, latent_dim)).astype(mx.bfloat16)
+                out4, _ = caches2[0].update_and_fetch(extra2, None)
+                mx.eval(out4)
+                ref_resumed = mx.concatenate([ref_trimmed, extra2], axis=2)
+                mx.eval(ref_resumed)
+                res_err = float(mx.max(mx.abs(out4.astype(mx.float32) - ref_resumed.astype(mx.float32))).item())
+                if kv_dtype == "bf16":
+                    assert res_err == 0.0, f"MLA BF16 cold-restore mismatch: {res_err}"
+                else:
+                    assert res_err < 0.25, f"MLA FP8 cold-restore err too high: {res_err}"
+            finally:
+                eng2.close()
 
 
 def test_cpp_expert_tracker_and_lookahead() -> None:
@@ -335,16 +372,30 @@ def test_p1_regressions() -> None:
             assert c2.n_complete_pages == 1101
             assert c2.quest.n_pages == 1101
             assert c2.quest.n_sboxes == 1101 // 16
-            # Sparse decode after >4K restore must succeed with zero shape errors
+            # Sparse decode after >4K restore must match C++ vs Python sparse output values
             c2.set_query(q)
             k_res, v_res = c2.update_and_fetch(k1, v1)
             mx.eval(k_res, v_res)
             assert k_res.shape[2] > 0
 
-            # Cross-page trim must keep Quest._tail_k synced with GenericSSDKVCache._tail_k
+            c2_py = GenericSSDKVCache(
+                eng2, 0, n_kv_heads, head_dim, use_bf16_pages=False, token_budget=64, use_cpp_ops=False
+            )
+            c2_py.restore_state(state)
+            c2_py.set_query(q)
+            k_py, v_py = c2_py.update_and_fetch(k1, v1)
+            mx.eval(k_py, v_py)
+            assert k_res.shape == k_py.shape and v_res.shape == v_py.shape
+            k_diff = float(mx.max(mx.abs(k_res.astype(mx.float32) - k_py.astype(mx.float32))).item())
+            v_diff = float(mx.max(mx.abs(v_res.astype(mx.float32) - v_py.astype(mx.float32))).item())
+            assert k_diff < 1e-2 and v_diff < 1e-2, f"C++ vs Python sparse mismatch: k={k_diff}, v={v_diff}"
+
+            # Cross-page trim must keep Quest._tail_k synced with GenericSSDKVCache._tail_k and preserve values
             c2.trim(5)
             assert c2._tail_k is not None and c2.quest._tail_k is not None
             assert c2._tail_k.shape == c2.quest._tail_k.shape
+            tail_diff = float(mx.max(mx.abs(c2._tail_k.astype(mx.float32) - c2.quest._tail_k.astype(mx.float32))).item())
+            assert tail_diff == 0.0, f"Post-trim tail_k divergence: {tail_diff}"
         finally:
             eng2.close()
 

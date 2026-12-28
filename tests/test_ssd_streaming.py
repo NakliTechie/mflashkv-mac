@@ -28,7 +28,7 @@ from mflashkv.ple_ssd import SSDNGramEmbedding
 from mflashkv.safetensors_index import SafetensorsShardIndex
 
 
-def test_ple_and_moe_ssd_parity(tmp_dir: Path) -> dict:
+def test_ple_and_moe_ssd_parity(tmp_path: Path) -> dict:
     mx.random.seed(42)
     group_size = 64
     bits = 4
@@ -72,12 +72,12 @@ def test_ple_and_moe_ssd_parity(tmp_dir: Path) -> dict:
             tensors_np[f"{base}.scales"] = np.array(qs)
             tensors_np[f"{base}.biases"] = np.array(qb)
 
-    shard_dir = tmp_dir / "mock_model"
+    shard_dir = tmp_path / "mock_model"
     shard_dir.mkdir()
     save_file(tensors_np, str(shard_dir / "model-00001-of-00001.safetensors"))
 
     with (
-        MFlashIOEngine(tmp_dir / "kv.bin", num_kv_layers=10, page_bytes=4096, cache_capacity_pages=16) as eng,
+        MFlashIOEngine(tmp_path / "kv.bin", num_kv_layers=10, page_bytes=4096, cache_capacity_pages=16) as eng,
         SafetensorsShardIndex(shard_dir, nocache=True) as sidx,
     ):
         # --- P5: PLE n-gram SSD streaming exact parity ---
