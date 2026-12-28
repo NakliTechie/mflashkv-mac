@@ -85,6 +85,21 @@ def load_mflashkv_model(
         resident_weights[name] = raw_bytes_to_mlx(raw, info.dtype, info.shape)
 
     sanitized = model.sanitize(resident_weights)
+    expected_keys = {k for k, _ in __import__("mlx.utils", fromlist=["tree_flatten"]).tree_flatten(model.parameters())}
+    missing = expected_keys - set(sanitized.keys())
+    unexpected_missing = [
+        k
+        for k in sorted(missing)
+        if not (
+            (offload_ple and ".ple_embedding.ngram_embedding." in k)
+            or (offload_experts and ".mlp.switch_mlp." in k)
+            or k.startswith(("mtp.", "model.mtp.", "model.visual.", "visual.", "vision_tower."))
+        )
+    ]
+    if unexpected_missing:
+        raise RuntimeError(
+            f"Missing {len(unexpected_missing)} resident model weights: {unexpected_missing[:5]}"
+        )
     model.load_weights(list(sanitized.items()), strict=False)
 
     # Wire SSD PLE streamer

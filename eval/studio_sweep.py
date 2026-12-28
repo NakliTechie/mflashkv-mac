@@ -186,7 +186,7 @@ def run_mode(
                             "passed": passed,
                             "ttft_s": round(ttft_s, 2),
                             "prefill_tok_s": round(len(prompt_ids) / max(ttft_s, 1e-6), 2),
-                            "decode_tok_s": round(len(gen) / max(dec_s, 1e-6), 2),
+                            "decode_tok_s": round(max(0, len(gen) - 1) / max(dec_s, 1e-6), 2),
                             "peak_mlx_mb": peak_mb,
                             "kv_misses": st_after.kv_misses - st_before.kv_misses,
                             "io_wait_ms": round((st_after.total_wait_us - st_before.total_wait_us) / 1000.0, 1),

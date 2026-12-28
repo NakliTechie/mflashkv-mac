@@ -225,7 +225,7 @@ def run_benchmark(
                         "passed": passed,
                         "ttft_s": round(ttft_s, 2),
                         "prefill_tok_s": round(len(prompt_ids) / max(ttft_s, 1e-6), 2),
-                        "decode_tok_s": round(len(gen_ssd) / max(decode_s, 1e-6), 2),
+                        "decode_tok_s": round(max(0, len(gen_ssd) - 1) / max(decode_s, 1e-6), 2),
                         "peak_mlx_mb": peak_ssd_mb,
                         "l3_recall": round(session.lookahead.metrics.recall, 4),
                         "expert_lru_hit_rate": round(exp_hit_rate, 4),
@@ -239,8 +239,11 @@ def run_benchmark(
                     if split_name == "dev":
                         entry["generated_text"] = txt_ssd
 
-                    # Optional in-memory KVCache baseline on the same Mac (for contexts <= 8K)
+                    # Optional in-memory KVCache baseline on the same patched model (KV-storage parity)
                     if run_in_memory_baseline and len(prompt_ids) <= 4096:
+                        del session
+                        __import__("gc").collect()
+                        mx.clear_cache()
                         mx.reset_peak_memory()
                         ref_cache = model.make_cache()
                         t_r0 = time.perf_counter()
