@@ -115,7 +115,10 @@ def _restore_caches(session: MFlashKVSession, snap: list[tuple[str, object]]) ->
             idx_cache: KVCache = c[1]
             ssd_kv.truncate(ssd_off)
             if hasattr(idx_cache, "truncate"):
-                idx_cache.truncate(idx_off)
+                try:
+                    idx_cache.truncate(idx_off, new_tail_k=ssd_kv._tail_k)
+                except TypeError:
+                    idx_cache.truncate(idx_off)
             else:
                 drop = int(idx_cache.offset) - idx_off
                 if drop > 0:
@@ -140,6 +143,11 @@ class SpeculativeDecoder:
         proposer: NgramDraftProposer | None = None,
     ) -> None:
         assert draft_k >= 2, "draft_k must be >= 2"
+        if getattr(session, "indexer_mode", "trained") == "quest":
+            raise ValueError(
+                "SpeculativeDecoder requires trained indexer mode; Quest staggered refresh "
+                "is not lossless under multi-token verify."
+            )
         self.session = session
         self.draft_k = draft_k
         self.proposer = proposer if proposer is not None else NgramDraftProposer()

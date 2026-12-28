@@ -15,7 +15,9 @@ Supports:
 
 from __future__ import annotations
 
+import hashlib
 import json
+import logging
 import re
 import shutil
 import tempfile
@@ -52,22 +54,67 @@ def _lcp_len(a: list[int], b: list[int]) -> int:
     return i
 
 
-def _sanitize_sid(sid: str | None) -> str:
-    if not sid:
+_LOG = logging.getLogger("mlx_nvme.server")
+_SID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_MAX_HTTP_BODY_BYTES = 16 * 1024 * 1024
+
+
+def _validate_sid(sid: str | None, allow_all: bool = False) -> str:
+    if sid is None or str(sid).strip() == "":
         return "default"
-    clean = re.sub(r"[^A-Za-z0-9_-]", "_", str(sid).strip())[:64]
-    return clean or "default"
+    s = str(sid).strip()
+    if s == "all":
+        if allow_all:
+            return "all"
+        raise ValueError("session_id 'all' is reserved for /v1/sessions/reset.")
+    if not _SID_RE.match(s):
+        raise ValueError(
+            "Invalid session_id: must be 1-64 characters matching [A-Za-z0-9_-]."
+        )
+    return s
+
+
+@dataclass
+class _Qwen4BackendState:
+    session: MFlashKVSession
+    kv_engine: MFlashIOEngine
+
+
+@dataclass
+class _GenericBackendState:
+    caches: list[GenericSSDKVCache]
+    engine: MFlashIOEngine
 
 
 @dataclass
 class _SessionSlot:
     session_id: str
+    backend: _Qwen4BackendState | _GenericBackendState
     tokens: list[int] = field(default_factory=list)
-    qwen4_session: MFlashKVSession | None = None
-    qwen4_kv_engine: MFlashIOEngine | None = None
-    generic_caches: list[GenericSSDKVCache] | None = None
-    generic_engine: MFlashIOEngine | None = None
+    checkpoint_gen: int = 0
     kv_path: Path | None = None
+
+
+def _detect_is_qwen4(model_spec: str, model_dir: Path) -> bool:
+    """Resolve local or Hugging Face config.json to decide Qwen4 vs generic mlx-lm runner."""
+    cfg_path = model_dir / "config.json"
+    if cfg_path.exists():
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        return str(cfg.get("model_type", "")).lower() in ("qwen4_moe", "qwen4_exp")
+    if model_spec.count("/") == 1 and not model_spec.startswith((".", "/", "~")):
+        try:
+            from huggingface_hub import hf_hub_download
+
+            downloaded = Path(hf_hub_download(repo_id=model_spec, filename="config.json"))
+            cfg = json.loads(downloaded.read_text(encoding="utf-8"))
+            return str(cfg.get("model_type", "")).lower() in ("qwen4_moe", "qwen4_exp")
+        except Exception:
+            return False
+    raise FileNotFoundError(
+        f"Model directory not found: {model_spec}. "
+        "Pass a local model path, set MFLASHKV_MODEL_DIR, or pass a Hugging Face repo ID "
+        "(e.g. --model mlx-community/Qwen3-4B-4bit)."
+    )
 
 
 class MFlashRunner:
@@ -120,19 +167,35 @@ class MFlashRunner:
         self._lock = threading.Lock()
         self._sessions: OrderedDict[str, _SessionSlot] = OrderedDict()
 
-        cfg_path = self.model_dir / "config.json"
-        if cfg_path.exists():
-            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
-            mtype = str(cfg.get("model_type", "")).lower()
-            self.is_qwen4 = mtype in ("qwen4_moe", "qwen4_exp")
-        elif self.model_spec.count("/") == 1 and not self.model_spec.startswith((".", "/", "~")):
-            self.is_qwen4 = False
-        else:
-            raise FileNotFoundError(
-                f"Model directory not found: {self.model_spec}. "
-                "Pass a local model path, set MFLASHKV_MODEL_DIR, or pass a Hugging Face repo ID "
-                "(e.g. --model mlx-community/Qwen3-4B-4bit)."
-            )
+        self.is_qwen4 = _detect_is_qwen4(self.model_spec, self.model_dir)
+
+        if self._session_dir is not None:
+            if self.is_qwen4:
+                raise ValueError(
+                    "--session-dir persistent disk resume is not supported for Qwen4 models yet; "
+                    "omit --session-dir or use a generic mlx-lm GQA model."
+                )
+            if self.encrypt_pages:
+                raise ValueError(
+                    "--session-dir cannot be combined with --encrypt-kv (ephemeral AES keys are "
+                    "crypto-shredded on exit); disable one of the two flags."
+                )
+
+        if not self.is_qwen4:
+            if self.speculative:
+                raise ValueError(
+                    "--speculative is only supported for Qwen4 models; omit --speculative for generic mlx-lm models."
+                )
+            if self.wired_cap_mb > 0:
+                _LOG.warning(
+                    "--wired-cap-mb=%d is ignored for generic mlx-lm models (Qwen4-only).",
+                    self.wired_cap_mb,
+                )
+            if self.indexer_mode == "trained":
+                _LOG.warning(
+                    "Generic mlx-lm models use training-free Quest indexing; overriding --indexer trained -> quest."
+                )
+                self.indexer_mode = "quest"
 
         self.shard_index = None
         self.engine: MFlashIOEngine | None = None
@@ -183,29 +246,85 @@ class MFlashRunner:
             self.eos_ids = {int(eos)}
         self.load_s = round(time.perf_counter() - t0, 2)
 
-    def _ensure_v04_attrs(self) -> None:
-        if not hasattr(self, "_sessions"):
-            self._sessions = OrderedDict()
-        if not hasattr(self, "max_sessions"):
-            self.max_sessions = 4
-        if not hasattr(self, "_session_dir"):
-            self._session_dir = None
-        if not hasattr(self, "use_cpp_ops"):
-            self.use_cpp_ops = True
-        if not hasattr(self, "kv_cache_mb"):
-            self.kv_cache_mb = 512
+    @classmethod
+    def from_loaded(
+        cls,
+        model: Any,
+        tokenizer: Any,
+        *,
+        model_name: str = "loaded-model",
+        model_spec: str | None = None,
+        kv_dtype: str = "bf16",
+        kv_cache_mb: int = 32,
+        indexer_mode: str = "quest",
+        prefill_chunk: int = 64,
+        encrypt_pages: bool = False,
+        session_dir: str | Path | None = None,
+        work_dir: str | Path | None = None,
+        max_sessions: int = 4,
+        use_cpp_ops: bool = True,
+        eos_ids: set[int] | None = None,
+    ) -> "MFlashRunner":
+        """Construct an MFlashRunner directly from an in-memory model and tokenizer (tests/embedding)."""
+        r = cls.__new__(cls)
+        r.model_spec = model_spec or model_name
+        r.model_dir = Path(model_name)
+        r.model_name = model_name
+        r.kv_dtype = kv_dtype
+        r.kv_cache_mb = kv_cache_mb
+        r.indexer_mode = indexer_mode
+        r.prefill_chunk = prefill_chunk
+        r.speculative = False
+        r.wired_cap_mb = 0
+        r.encrypt_pages = encrypt_pages
+        r.max_sessions = max(1, int(max_sessions))
+        r.use_cpp_ops = bool(use_cpp_ops)
+        r.is_qwen4 = False
+        r.shard_index = None
+        r.engine = None
+        r.model = model
+        r.tokenizer = tokenizer
+        if eos_ids is not None:
+            r.eos_ids = set(eos_ids)
+        else:
+            eos = getattr(tokenizer, "eos_token_id", None)
+            r.eos_ids = {int(x) for x in eos} if isinstance(eos, list) else ({int(eos)} if eos is not None else set())
+        r.load_s = 0.01
+        r._lock = threading.Lock()
+        r._sessions = OrderedDict()
+        if session_dir is not None:
+            r._session_dir = Path(session_dir)
+            r._session_dir.mkdir(parents=True, exist_ok=True)
+            r._work_dir = r._session_dir
+            r._owns_tmp = False
+        elif work_dir is not None:
+            r._session_dir = None
+            r._work_dir = Path(work_dir)
+            r._work_dir.mkdir(parents=True, exist_ok=True)
+            r._owns_tmp = False
+        else:
+            r._session_dir = None
+            r._work_dir = Path(tempfile.mkdtemp(prefix="mflashkv_run_"))
+            r._owns_tmp = True
+        return r
 
     @property
     def _active_tokens(self) -> list[int]:
-        self._ensure_v04_attrs()
         slot = self._sessions.get("default")
         return slot.tokens if slot is not None else []
 
-    @_active_tokens.setter
-    def _active_tokens(self, value: list[int]) -> None:
-        self._ensure_v04_attrs()
-        if "default" in self._sessions:
-            self._sessions["default"].tokens = list(value)
+    def _model_fingerprint(self) -> str:
+        """Stable model + cache-geometry fingerprint so incompatible checkpoints never load."""
+        layers = getattr(self.model, "layers", None)
+        n_layers = len(layers) if layers is not None else 0
+        n_kv, hd = 0, 0
+        if layers:
+            attn0 = getattr(layers[0], "self_attn", None)
+            if attn0 is not None:
+                n_kv = int(getattr(attn0, "n_kv_heads", getattr(attn0, "num_key_value_heads", 0)))
+                hd = int(getattr(attn0, "head_dim", 0))
+        sig = f"{getattr(self, 'model_spec', self.model_name)}|{self.model_name}|{self.kv_dtype}|{n_layers}|{n_kv}|{hd}"
+        return hashlib.sha256(sig.encode("utf-8")).hexdigest()[:24]
 
     def _session_paths(self, sid: str) -> tuple[Path, Path, Path, Path]:
         base = self._work_dir / f"sess_{sid}"
@@ -222,16 +341,17 @@ class MFlashRunner:
             self._session_dir is None
             or self.is_qwen4
             or self.encrypt_pages
-            or slot.generic_engine is None
-            or slot.generic_caches is None
+            or not isinstance(slot.backend, _GenericBackendState)
         ):
             return False
         kv_path, idx_path, meta_path, scales_path = self._session_paths(slot.session_id)
-        slot.generic_engine.save_session_index(idx_path)
+        slot.checkpoint_gen += 1
+        gen = slot.checkpoint_gen
+        slot.backend.engine.save_session_index(idx_path)
 
-        npz_dict: dict[str, np.ndarray] = {}
+        npz_dict: dict[str, np.ndarray] = {"checkpoint_gen": np.array([gen], dtype=np.int64)}
         layer_meta: list[dict[str, Any]] = []
-        for i, cache in enumerate(slot.generic_caches):
+        for i, cache in enumerate(slot.backend.caches):
             st = cache.export_state()
             npz_dict[f"scales_{i}"] = st["scales"]
             has_tail = "tail_k" in st and st["tail_k"] is not None
@@ -267,11 +387,15 @@ class MFlashRunner:
 
         meta = {
             "session_id": slot.session_id,
+            "checkpoint_gen": gen,
             "model_name": self.model_name,
+            "model_fingerprint": self._model_fingerprint(),
             "kv_dtype": self.kv_dtype,
+            "layer_count": len(layer_meta),
             "tokens": slot.tokens,
             "layers": layer_meta,
             "kv_path": str(kv_path),
+            "kv_file_size": kv_path.stat().st_size if kv_path.exists() else 0,
             "saved_at": time.time(),
         }
         tmp_meta = meta_path.with_suffix(".meta.tmp")
@@ -279,17 +403,29 @@ class MFlashRunner:
         tmp_meta.replace(meta_path)
         return True
 
+    def _quarantine_corrupt_checkpoint(self, sid: str) -> None:
+        kv_p, idx_p, meta_p, sc_p = self._session_paths(sid)
+        for p in (meta_p, idx_p, sc_p):
+            if p.exists():
+                p.replace(p.with_suffix(p.suffix + ".corrupt"))
+
     def _try_restore_slot_from_disk(self, sid: str) -> _SessionSlot | None:
-        """Reload a persisted generic session from NVMe in <100 ms with zero re-prefill."""
+        """Reload a persisted generic session from NVMe after validating fingerprint & generation."""
         if self._session_dir is None or self.is_qwen4 or self.encrypt_pages:
             return None
         kv_path, idx_path, meta_path, scales_path = self._session_paths(sid)
         if not (kv_path.exists() and idx_path.exists() and meta_path.exists() and scales_path.exists()):
             return None
+        eng: MFlashIOEngine | None = None
         try:
             meta = json.loads(meta_path.read_text(encoding="utf-8"))
             if meta.get("kv_dtype") != self.kv_dtype or meta.get("model_name") != self.model_name:
                 return None
+            saved_fp = meta.get("model_fingerprint")
+            if saved_fp is not None and saved_fp != self._model_fingerprint():
+                return None
+            if kv_path.stat().st_size < int(meta.get("kv_file_size", 0)):
+                raise ValueError("KV backing file truncated relative to checkpoint metadata")
             caches, eng = make_ssd_prompt_cache(
                 self.model,
                 kv_store_path=kv_path,
@@ -299,9 +435,16 @@ class MFlashRunner:
                 use_cpp_ops=self.use_cpp_ops,
                 open_existing=True,
             )
+            if len(meta.get("layers", [])) != len(caches):
+                raise ValueError(
+                    f"Checkpoint layer_count ({len(meta.get('layers', []))}) != model layers ({len(caches)})"
+                )
             eng.load_session_index(idx_path)
             with np.load(scales_path) as data:
-                for i, (cache, lm) in enumerate(zip(caches, meta["layers"])):
+                if "checkpoint_gen" in data and "checkpoint_gen" in meta:
+                    if int(data["checkpoint_gen"][0]) != int(meta["checkpoint_gen"]):
+                        raise ValueError("Checkpoint generation mismatch between scales and meta")
+                for i, (cache, lm) in enumerate(zip(caches, meta["layers"], strict=True)):
                     st: dict[str, Any] = {
                         "offset": lm["offset"],
                         "n_complete_pages": lm["n_complete_pages"],
@@ -328,24 +471,24 @@ class MFlashRunner:
                     cache.restore_state(st)
             return _SessionSlot(
                 session_id=sid,
+                backend=_GenericBackendState(caches=caches, engine=eng),
                 tokens=[int(t) for t in meta["tokens"]],
-                generic_caches=caches,
-                generic_engine=eng,
+                checkpoint_gen=int(meta.get("checkpoint_gen", 0)),
                 kv_path=kv_path,
             )
-        except Exception:
+        except (OSError, ValueError, KeyError, json.JSONDecodeError) as exc:
+            if eng is not None:
+                eng.close()
+            _LOG.warning("Quarantining corrupt session checkpoint '%s': %s", sid, exc)
+            self._quarantine_corrupt_checkpoint(sid)
             return None
 
     def _close_slot(self, slot: _SessionSlot, remove_files: bool = False) -> None:
         slot.tokens = []
-        slot.qwen4_session = None
-        if slot.qwen4_kv_engine is not None:
-            slot.qwen4_kv_engine.close()
-            slot.qwen4_kv_engine = None
-        slot.generic_caches = None
-        if slot.generic_engine is not None:
-            slot.generic_engine.close()
-            slot.generic_engine = None
+        if isinstance(slot.backend, _Qwen4BackendState):
+            slot.backend.kv_engine.close()
+        elif isinstance(slot.backend, _GenericBackendState):
+            slot.backend.engine.close()
         if remove_files:
             if slot.kv_path is not None:
                 slot.kv_path.unlink(missing_ok=True)
@@ -361,7 +504,7 @@ class MFlashRunner:
         self._close_slot(old_slot, remove_files=not persisted)
 
     def _get_or_restore_slot(self, session_id: str) -> _SessionSlot | None:
-        sid = _sanitize_sid(session_id)
+        sid = _validate_sid(session_id)
         if sid in self._sessions:
             self._sessions.move_to_end(sid)
             return self._sessions[sid]
@@ -396,14 +539,17 @@ class MFlashRunner:
         return list(out.values())
 
     def reset_session(self, session_id: str | None = "default") -> None:
-        """Discard one session (or all sessions if session_id == 'all')."""
-        self._ensure_v04_attrs()
-        if session_id == "all":
+        """Discard one session (or all active and persisted sessions if session_id == 'all')."""
+        sid = _validate_sid(session_id, allow_all=True)
+        if sid == "all":
             for slot in list(self._sessions.values()):
                 self._close_slot(slot, remove_files=True)
             self._sessions.clear()
+            if self._session_dir is not None:
+                for p in self._session_dir.glob("sess_*"):
+                    if p.is_file():
+                        p.unlink(missing_ok=True)
             return
-        sid = _sanitize_sid(session_id)
         slot = self._sessions.pop(sid, None)
         if slot is not None:
             self._close_slot(slot, remove_files=True)
@@ -416,13 +562,12 @@ class MFlashRunner:
         self, index_path: str | Path | None = None, session_id: str = "default"
     ) -> dict[str, Any]:
         """Atomically persist a session's KV block index and fsync the NVMe backing store."""
-        self._ensure_v04_attrs()
-        sid = _sanitize_sid(session_id)
+        sid = _validate_sid(session_id)
         slot = self._sessions.get(sid)
         if slot is None:
             raise RuntimeError(f"No active KV session '{sid}' to save.")
-        if self.is_qwen4:
-            q_eng = slot.qwen4_kv_engine or self.engine
+        if isinstance(slot.backend, _Qwen4BackendState):
+            q_eng = slot.backend.kv_engine or self.engine
             if q_eng is None or index_path is None:
                 raise RuntimeError("index_path is required to save a Qwen4 session.")
             q_eng.save_session_index(index_path)
@@ -433,9 +578,12 @@ class MFlashRunner:
                 "cached_tokens": len(slot.tokens),
             }
         if index_path is not None:
-            assert slot.generic_engine is not None
-            slot.generic_engine.save_session_index(index_path)
+            slot.backend.engine.save_session_index(index_path)
         persisted = self._persist_slot_to_disk(slot)
+        if index_path is None and not persisted:
+            raise RuntimeError(
+                "Cannot persist session: configure --session-dir (and disable --encrypt-kv)."
+            )
         return {
             "saved": True,
             "session_id": sid,
@@ -484,11 +632,24 @@ class MFlashRunner:
         session_id: str = "default",
     ) -> Iterator[tuple[str, dict[str, Any] | None]]:
         """Yield (text_delta, None) per step, then ("", final_stats) on completion."""
-        self._ensure_v04_attrs()
-        sid = _sanitize_sid(session_id)
+        sid = _validate_sid(session_id)
         with self._lock:
             prompt_ids = self._encode(prompt)
             n_prompt = len(prompt_ids)
+            if max_tokens <= 0:
+                yield "", {
+                    "session_id": sid,
+                    "restored_from_disk": False,
+                    "prompt_tokens": n_prompt,
+                    "cached_prefix_tokens": 0,
+                    "prefilled_new_tokens": 0,
+                    "completion_tokens": 0,
+                    "ttft_s": 0.0,
+                    "prefill_tok_s": 0.0,
+                    "decode_tok_s": 0.0,
+                    "peak_gpu_mb": 0.0,
+                }
+                return
             mx.reset_peak_memory()
 
             if not reuse_session:
@@ -512,11 +673,11 @@ class MFlashRunner:
                 if (
                     reuse_session
                     and slot is not None
-                    and slot.qwen4_session is not None
+                    and isinstance(slot.backend, _Qwen4BackendState)
                     and lcp > 0
                     and lcp == len(active_tokens)
                 ):
-                    session = slot.qwen4_session
+                    session = slot.backend.session
                     cached_prefix = lcp
                 else:
                     if slot is not None:
@@ -544,8 +705,7 @@ class MFlashRunner:
                     )
                     slot = _SessionSlot(
                         session_id=sid,
-                        qwen4_session=session,
-                        qwen4_kv_engine=q_kv_eng,
+                        backend=_Qwen4BackendState(session=session, kv_engine=q_kv_eng),
                         kv_path=q_kv_path,
                     )
                     self._sessions[sid] = slot
@@ -554,9 +714,13 @@ class MFlashRunner:
                 delta_ids = prompt_ids[cached_prefix:]
                 ids_arr = mx.array([delta_ids], dtype=mx.int32)
                 logits = None
-                for s0 in range(0, len(delta_ids), self.prefill_chunk):
-                    logits = session.step(ids_arr[:, s0 : s0 + self.prefill_chunk])
-                    mx.eval(logits)
+                try:
+                    for s0 in range(0, len(delta_ids), self.prefill_chunk):
+                        logits = session.step(ids_arr[:, s0 : s0 + self.prefill_chunk])
+                        mx.eval(logits)
+                except Exception:
+                    self.reset_session(sid)
+                    raise
                 ttft_s = time.perf_counter() - t_pre0
                 assert logits is not None
                 first_tok = _sample_next_token(logits[0, -1], temperature)
@@ -564,6 +728,7 @@ class MFlashRunner:
                 prev_text = self.tokenizer.decode(generated)
                 slot.tokens = list(prompt_ids)
                 t_dec0 = time.perf_counter()
+                spec_desync = False
                 try:
                     yield prev_text, None
 
@@ -577,7 +742,7 @@ class MFlashRunner:
                             k_draft = min(3, rem - 1)
                             drafts = dec.proposer.propose(k_draft) if k_draft > 0 else []
                             emitted = dec.verify_step(generated[-1], drafts)
-                            for tok in emitted:
+                            for idx_e, tok in enumerate(emitted):
                                 generated.append(tok)
                                 slot.tokens = prompt_ids + generated[:-1]
                                 dec.proposer.ingest([tok])
@@ -587,6 +752,8 @@ class MFlashRunner:
                                 if delta:
                                     yield delta, None
                                 if tok in self.eos_ids or len(generated) >= max_tokens:
+                                    if idx_e + 1 < len(emitted):
+                                        spec_desync = True
                                     break
                     else:
                         for _ in range(max_tokens - 1):
@@ -602,16 +769,27 @@ class MFlashRunner:
                             prev_text = cur_text
                             if delta:
                                 yield delta, None
+                except Exception:
+                    self.reset_session(sid)
+                    raise
                 finally:
-                    slot.tokens = prompt_ids + generated[:-1]
+                    if spec_desync:
+                        self.reset_session(sid)
+                    elif sid in self._sessions:
+                        slot.tokens = prompt_ids + generated[:-1]
                 dec_s = time.perf_counter() - t_dec0
             else:
                 lcp = _lcp_len(active_tokens, prompt_ids)
                 if lcp == n_prompt and lcp > 0:
                     lcp -= 1
 
-                if reuse_session and slot is not None and slot.generic_caches is not None and lcp > 0:
-                    caches = slot.generic_caches
+                if (
+                    reuse_session
+                    and slot is not None
+                    and isinstance(slot.backend, _GenericBackendState)
+                    and lcp > 0
+                ):
+                    caches = slot.backend.caches
                     drop = len(active_tokens) - lcp
                     if drop > 0:
                         for c in caches:
@@ -636,8 +814,7 @@ class MFlashRunner:
                     )
                     slot = _SessionSlot(
                         session_id=sid,
-                        generic_caches=caches,
-                        generic_engine=eng,
+                        backend=_GenericBackendState(caches=caches, engine=eng),
                         kv_path=kv_path,
                     )
                     self._sessions[sid] = slot
@@ -649,9 +826,13 @@ class MFlashRunner:
                 delta_ids = prompt_ids[cached_prefix:]
                 ids_arr = mx.array([delta_ids], dtype=mx.int32)
                 logits = None
-                for s0 in range(0, len(delta_ids), self.prefill_chunk):
-                    logits = self.model(ids_arr[:, s0 : s0 + self.prefill_chunk], cache=caches)
-                    mx.eval(logits)
+                try:
+                    for s0 in range(0, len(delta_ids), self.prefill_chunk):
+                        logits = self.model(ids_arr[:, s0 : s0 + self.prefill_chunk], cache=caches)
+                        mx.eval(logits)
+                except Exception:
+                    self.reset_session(sid)
+                    raise
                 ttft_s = time.perf_counter() - t_pre0
                 assert logits is not None
                 first_tok = _sample_next_token(logits[0, -1], temperature)
@@ -678,9 +859,13 @@ class MFlashRunner:
                         prev_text = cur_text
                         if delta:
                             yield delta, None
+                except Exception:
+                    self.reset_session(sid)
+                    raise
                 finally:
-                    slot.tokens = prompt_ids + generated[:-1]
-                    self._persist_slot_to_disk(slot)
+                    if sid in self._sessions:
+                        slot.tokens = prompt_ids + generated[:-1]
+                        self._persist_slot_to_disk(slot)
                 dec_s = time.perf_counter() - t_dec0
 
             prefilled_new = n_prompt - cached_prefix
@@ -741,7 +926,6 @@ def make_openai_server(
             self.wfile.write(raw)
 
         def do_GET(self) -> None:
-            runner._ensure_v04_attrs()
             if self.path == "/health":
                 with runner._lock:
                     health = {
@@ -779,22 +963,46 @@ def make_openai_server(
                 self._send_json(404, {"error": f"Unknown endpoint {self.path}"})
 
         def do_POST(self) -> None:
-            length = int(self.headers.get("Content-Length", "0"))
-            raw_body = self.rfile.read(length).decode("utf-8") if length > 0 else "{}"
-            payload = json.loads(raw_body) if raw_body.strip() else {}
-            sid = payload.get("session_id") or self.headers.get("X-Session-Id") or "default"
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                self._send_json(400, {"error": "Invalid Content-Length header"})
+                return
+            if length < 0 or length > _MAX_HTTP_BODY_BYTES:
+                self._send_json(413, {"error": f"Request body exceeds {_MAX_HTTP_BODY_BYTES} byte limit"})
+                return
+            try:
+                raw_body = self.rfile.read(length).decode("utf-8") if length > 0 else "{}"
+                payload = json.loads(raw_body) if raw_body.strip() else {}
+                if not isinstance(payload, dict):
+                    raise ValueError("JSON body must be an object")
+            except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+                self._send_json(400, {"error": f"Invalid JSON request: {exc}"})
+                return
+
+            raw_sid = payload.get("session_id") or self.headers.get("X-Session-Id") or "default"
 
             if self.path == "/v1/sessions/reset":
-                with runner._lock:
-                    runner.reset_session(sid)
-                self._send_json(200, {"reset": True, "session_id": sid, "cached_tokens": 0})
+                try:
+                    sid = _validate_sid(raw_sid, allow_all=True)
+                    with runner._lock:
+                        runner.reset_session(sid)
+                    self._send_json(200, {"reset": True, "session_id": sid, "cached_tokens": 0})
+                except ValueError as exc:
+                    self._send_json(400, {"error": str(exc)})
                 return
 
             if self.path == "/v1/sessions/save":
-                idx_path = payload.get("index_path")
+                if "index_path" in payload and payload["index_path"] is not None:
+                    self._send_json(
+                        400,
+                        {"error": "index_path is not accepted over HTTP; configure --session-dir on the server."},
+                    )
+                    return
                 try:
+                    sid = _validate_sid(raw_sid)
                     with runner._lock:
-                        res = runner.save_session(idx_path, session_id=sid)
+                        res = runner.save_session(None, session_id=sid)
                     self._send_json(200, res)
                 except Exception as exc:
                     self._send_json(400, {"error": str(exc)})
@@ -804,23 +1012,37 @@ def make_openai_server(
                 self._send_json(404, {"error": f"Unknown endpoint {self.path}"})
                 return
 
-            messages = payload.get("messages") or []
-            max_tokens = int(payload.get("max_tokens", 128))
-            temperature = float(payload.get("temperature", 0.0))
-            stream = bool(payload.get("stream", False))
-            reuse_session = bool(payload.get("reuse_session", True))
+            try:
+                sid = _validate_sid(raw_sid)
+                messages = payload.get("messages") or []
+                if not isinstance(messages, list):
+                    raise ValueError("messages must be a list")
+                max_tokens = int(payload.get("max_tokens", 128))
+                temperature = float(payload.get("temperature", 0.0))
+                if temperature < 0.0:
+                    raise ValueError("temperature must be >= 0")
+                stream = bool(payload.get("stream", False))
+                reuse_session = bool(payload.get("reuse_session", True))
+            except (TypeError, ValueError) as exc:
+                self._send_json(400, {"error": str(exc)})
+                return
+
             prompt = runner.format_messages(messages)
             cid = f"chatcmpl-{uuid.uuid4().hex[:12]}"
             created = int(time.time())
 
             if not stream:
-                text, stats = runner.generate(
-                    prompt,
-                    max_tokens=max_tokens,
-                    temperature=temperature,
-                    reuse_session=reuse_session,
-                    session_id=sid,
-                )
+                try:
+                    text, stats = runner.generate(
+                        prompt,
+                        max_tokens=max_tokens,
+                        temperature=temperature,
+                        reuse_session=reuse_session,
+                        session_id=sid,
+                    )
+                except Exception as exc:
+                    self._send_json(500, {"error": str(exc)})
+                    return
                 self._send_json(
                     200,
                     {

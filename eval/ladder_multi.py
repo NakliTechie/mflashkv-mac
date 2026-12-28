@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import statistics
 import sys
 import time
@@ -33,32 +32,64 @@ def main() -> int:
     p.add_argument("--index", type=str, default=str(DEFAULT_INDEX_PATH))
     p.add_argument("--jsonl", type=str, default="./ladder_5x_runs.jsonl")
     p.add_argument("--out", type=str, default="./ladder_5x_summary.json")
+    p.add_argument("--allow-large-temp", action="store_true", help="Acknowledge >500 MB temporary KV store for >=64K runs")
     args = p.parse_args()
+
+    page_bytes = 4096 if args.kv_dtype == "fp8" else 8192
+    est_kv_mb = (max(args.lengths) // 4) * 10 * page_bytes / (1024 * 1024)
+    if est_kv_mb > 500 and not args.allow_large_temp:
+        print(
+            f"[warn] Estimated temp KV store ({est_kv_mb:.0f} MiB) exceeds 500 MiB default cap; "
+            "pass --allow-large-temp to proceed.",
+            file=sys.stderr,
+        )
+        return 2
 
     jsonl_path = Path(args.jsonl)
     all_runs: list[dict] = []
-    done_cases: set[tuple[int, str, int]] = set()
+    done_cases: set[tuple] = set()
     if jsonl_path.exists():
         for line in jsonl_path.read_text(encoding="utf-8").splitlines():
             line = line.strip()
             if line:
                 row = json.loads(line)
                 all_runs.append(row)
-                done_cases.add((row["trial"], row["mode"], row["target_tokens"]))
+                if not row.get("error"):
+                    done_cases.add((
+                        row["trial"],
+                        row["mode"],
+                        row["target_tokens"],
+                        row.get("kv_dtype", args.kv_dtype),
+                        row.get("indexer", args.indexer),
+                        row.get("decode_steps", args.decode_steps),
+                    ))
 
     t_start = time.perf_counter()
     for trial in range(args.start_trial, args.trials + 1):
         print(f"\n================ TRIAL {trial}/{args.trials} ================", flush=True)
         for mode in args.modes:
-            rem_lengths = [L for L in args.lengths if (trial, mode, L) not in done_cases]
+            rem_lengths = [
+                L
+                for L in args.lengths
+                if (trial, mode, L, args.kv_dtype, args.indexer, args.decode_steps) not in done_cases
+            ]
             if not rem_lengths:
                 print(f"[skip] trial={trial} mode={mode} already complete in {jsonl_path}", flush=True)
                 continue
 
             def _record(load_s: float, rec: dict, _t=trial, _m=mode) -> None:
-                row = {"trial": _t, "mode": _m, "load_s": load_s, **rec}
+                row = {
+                    "trial": _t,
+                    "mode": _m,
+                    "kv_dtype": args.kv_dtype,
+                    "indexer": args.indexer,
+                    "decode_steps": args.decode_steps,
+                    "load_s": load_s,
+                    **rec,
+                }
                 all_runs.append(row)
-                done_cases.add((_t, _m, rec["target_tokens"]))
+                if not row.get("error"):
+                    done_cases.add((_t, _m, rec["target_tokens"], args.kv_dtype, args.indexer, args.decode_steps))
                 with jsonl_path.open("a", encoding="utf-8") as f:
                     f.write(json.dumps(row) + "\n")
 
@@ -74,11 +105,19 @@ def main() -> int:
                 on_case=_record,
             )
 
-    # Aggregate mean and std per (target_tokens, mode)
+    # Aggregate mean and std per (target_tokens, mode) over non-errored trials only
     summary_rows = []
     for length in args.lengths:
         for mode in args.modes:
-            subset = [r for r in all_runs if r["target_tokens"] == length and r["mode"] == mode]
+            subset = [
+                r
+                for r in all_runs
+                if r["target_tokens"] == length
+                and r["mode"] == mode
+                and not r.get("error")
+                and r.get("kv_dtype", args.kv_dtype) == args.kv_dtype
+                and r.get("indexer", args.indexer) == args.indexer
+            ]
             if not subset:
                 continue
 

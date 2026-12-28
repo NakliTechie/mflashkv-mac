@@ -198,11 +198,22 @@ class MFlashIOEngine:
         buf_type = ctypes.c_uint8 * nbytes
         self._pool_raw = np.ctypeslib.as_array(buf_type.from_address(ptr))
         self.pool_pages = self._pool_raw.reshape(cache_capacity_pages, page_bytes)
+        self._inflight_buffers: dict[int, tuple] = {}
 
     def close(self) -> None:
         if getattr(self, "_handle", None):
+            # Ensure any pending lazy MLX ops referencing this engine complete before destroy
+            try:
+                import sys
+
+                if "mlx.core" in sys.modules:
+                    sys.modules["mlx.core"].synchronize()
+            except Exception:
+                pass
             self._lib.mflashkv_destroy(self._handle)
             self._handle = None
+            if hasattr(self, "_inflight_buffers"):
+                self._inflight_buffers.clear()
 
     def __enter__(self) -> "MFlashIOEngine":
         return self
@@ -272,9 +283,12 @@ class MFlashIOEngine:
     def wait(self, ticket: int) -> None:
         if ticket == 0:
             return
-        rc = self._lib.mflashkv_wait(self._handle, ticket)
-        if rc != 0:
-            raise OSError(f"mflashkv_wait failed rc={rc} for ticket={ticket}")
+        try:
+            rc = self._lib.mflashkv_wait(self._handle, ticket)
+            if rc != 0:
+                raise OSError(f"mflashkv_wait failed rc={rc} for ticket={ticket}")
+        finally:
+            self._inflight_buffers.pop(ticket, None)
 
     def unpin_slots(self, slots: np.ndarray) -> None:
         if slots.size == 0:
@@ -314,7 +328,14 @@ class MFlashIOEngine:
         """Gather pages and copy into a contiguous [count, page_bytes] uint8 buffer in one C++ call."""
         pids = np.ascontiguousarray(page_ids, dtype=np.uint32)
         count = int(pids.size)
-        if dst is None or dst.shape[0] < count or dst.shape[1] != self.page_bytes:
+        if (
+            dst is None
+            or dst.dtype != np.uint8
+            or not dst.flags["C_CONTIGUOUS"]
+            or dst.ndim != 2
+            or dst.shape[0] < count
+            or dst.shape[1] != self.page_bytes
+        ):
             out = np.empty((count, self.page_bytes), dtype=np.uint8)
         else:
             out = dst[:count]
@@ -344,19 +365,34 @@ class MFlashIOEngine:
         offs = np.ascontiguousarray(offsets, dtype=np.uint64)
         szs = np.ascontiguousarray(sizes, dtype=np.uint64)
         count = len(dst_buffers)
+        if int(offs.size) != count or int(szs.size) != count:
+            raise ValueError(
+                f"read_file_async length mismatch: offsets={offs.size}, sizes={szs.size}, dst={count}"
+            )
+        for i, buf in enumerate(dst_buffers):
+            if not buf.flags["C_CONTIGUOUS"]:
+                raise ValueError(f"read_file_async dst_buffers[{i}] must be C-contiguous")
+            if buf.nbytes < int(szs[i]):
+                raise ValueError(
+                    f"read_file_async dst_buffers[{i}] too small ({buf.nbytes} < {int(szs[i])})"
+                )
         ptr_arr = (ctypes.c_void_p * count)(
             *(buf.ctypes.data for buf in dst_buffers)
         )
-        ticket = self._lib.mflashkv_read_file_async(
-            self._handle,
-            fd,
-            offs.ctypes.data_as(ctypes.POINTER(ctypes.c_uint64)),
-            szs.ctypes.data_as(ctypes.POINTER(ctypes.c_uint64)),
-            ptr_arr,
-            count,
-            priority,
+        ticket = int(
+            self._lib.mflashkv_read_file_async(
+                self._handle,
+                fd,
+                offs.ctypes.data_as(ctypes.POINTER(ctypes.c_uint64)),
+                szs.ctypes.data_as(ctypes.POINTER(ctypes.c_uint64)),
+                ptr_arr,
+                count,
+                priority,
+            )
         )
-        return int(ticket)
+        if ticket != 0:
+            self._inflight_buffers[ticket] = (offs, szs, list(dst_buffers), ptr_arr)
+        return ticket
 
     @property
     def handle_ptr(self) -> int:

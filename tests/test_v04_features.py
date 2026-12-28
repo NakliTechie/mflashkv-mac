@@ -79,38 +79,17 @@ def _make_tiny_runner(
     max_sessions: int = 4,
     kv_dtype: str = "bf16",
 ) -> MFlashRunner:
-    r = MFlashRunner.__new__(MFlashRunner)
-    r.model_spec = "tiny-test"
-    r.model_dir = Path("tiny-test")
-    r.model_name = "tiny-test"
-    r.kv_dtype = kv_dtype
-    r.kv_cache_mb = 8
-    r.indexer_mode = "quest"
-    r.prefill_chunk = 8
-    r.speculative = False
-    r.wired_cap_mb = 0
-    r.encrypt_pages = False
-    r.max_sessions = max_sessions
-    r.use_cpp_ops = True
-    r.is_qwen4 = False
-    r.shard_index = None
-    r.engine = None
-    r.model = model
-    r.tokenizer = _TinyTokenizer()
-    r.eos_ids = {63}
-    r.load_s = 0.01
-    r._lock = threading.Lock()
-    r._sessions = __import__("collections").OrderedDict()
-    if session_dir is not None:
-        session_dir.mkdir(parents=True, exist_ok=True)
-        r._session_dir = session_dir
-        r._work_dir = session_dir
-        r._owns_tmp = False
-    else:
-        r._session_dir = None
-        r._work_dir = Path(tempfile.mkdtemp(prefix="mflashkv_v04_"))
-        r._owns_tmp = True
-    return r
+    return MFlashRunner.from_loaded(
+        model,
+        _TinyTokenizer(),
+        model_name="tiny-test",
+        kv_dtype=kv_dtype,
+        kv_cache_mb=8,
+        prefill_chunk=8,
+        session_dir=session_dir,
+        max_sessions=max_sessions,
+        eos_ids={63},
+    )
 
 
 def test_cpp_generic_kv_parity() -> None:

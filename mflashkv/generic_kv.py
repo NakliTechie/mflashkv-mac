@@ -4,7 +4,7 @@ v0.4.0 upgrades:
   - Uses native C++20 `libmlx` ops (`gather_pages_kv`, `put_pages_kv`, `gather_decode_kv`)
     for zero-copy, zero-NumPy-overhead page packing, FP8 quantization, and decode gather.
   - Supports `use_cpp_ops=False` toggle for clean v0.3 vs. v0.4 A/B benchmarking.
-  - Supports `export_meta()` / `restore_meta()` for <100 ms cold-restart disk session resume.
+  - Supports `export_state()` / `restore_state()` for <100 ms cold-restart disk session resume.
 """
 
 from __future__ import annotations
@@ -17,17 +17,13 @@ import numpy as np
 from mlx_lm.models.cache import create_attention_mask
 
 from mflashkv.io_engine import MFlashIOEngine
-from mflashkv.kv_cache import FP8_E4M3_MAX, TOKENS_PER_PAGE
+from mflashkv.kv_cache import FP8_E4M3_MAX, TOKENS_PER_PAGE, align_up_4k as _align_up_4k, grow_scale_buffer
 from mflashkv.quest_indexer import QuestPageIndexer
 
 try:
     from mflashkv import _cpp_ops as _CPP_OPS
 except ImportError:
     _CPP_OPS = None
-
-
-def _align_up_4k(n: int) -> int:
-    return ((n + 4095) // 4096) * 4096
 
 
 class GenericSSDKVCache:
@@ -100,17 +96,9 @@ class GenericSSDKVCache:
         self._pending_query = q
 
     def _ensure_scale_cap(self, needed: int) -> None:
-        if needed <= self._scale_cap:
-            return
-        new_cap = max(needed, self._scale_cap * 2)
-        new_arr = np.ones((new_cap, 2, self.n_kv_heads), dtype=np.float32)
-        copy_n = min(self.n_complete_pages, self._scale_cap)
-        if copy_n > 0:
-            new_arr[:copy_n] = self._page_scales[:copy_n]
-        # Retain old NumPy allocation so lazy C++ gather ops holding its data ptr never UAF
-        self._retired_scales.append(self._page_scales)
-        self._page_scales = new_arr
-        self._scale_cap = new_cap
+        self._page_scales, self._scale_cap = grow_scale_buffer(
+            self._page_scales, self._retired_scales, self.n_complete_pages, needed
+        )
 
     def _pack_pages(self, k_flush: mx.array, v_flush: mx.array, n_pages: int) -> tuple[np.ndarray, np.ndarray | None]:
         """Python fallback pack [n_pages * r, n_kv_heads, head_dim] K/V into [n_pages, engine.page_bytes]."""

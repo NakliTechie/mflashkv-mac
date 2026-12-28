@@ -15,23 +15,6 @@ import numpy as np
 # macOS F_NOCACHE fcntl command
 _F_NOCACHE = getattr(fcntl, "F_NOCACHE", 48)
 
-DTYPE_ITEMSIZE = {
-    "BOOL": 1,
-    "U8": 1,
-    "I8": 1,
-    "F8_E4M3": 1,
-    "I16": 2,
-    "U16": 2,
-    "F16": 2,
-    "BF16": 2,
-    "I32": 4,
-    "U32": 4,
-    "F32": 4,
-    "I64": 8,
-    "U64": 8,
-    "F64": 8,
-}
-
 DTYPE_TO_MLX = {
     "U8": mx.uint8,
     "I8": mx.int8,

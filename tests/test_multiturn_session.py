@@ -45,34 +45,17 @@ def _make_tiny_llama_runner(tmp: Path) -> MFlashRunner:
     model = llama.Model(args)
     mx.eval(model.parameters())
 
-    runner = MFlashRunner.__new__(MFlashRunner)
-    runner.model_spec = str(tmp / "tiny-llama")
-    runner.model_dir = tmp / "tiny-llama"
-    runner.model_name = "tiny-llama-multiturn"
-    runner.kv_dtype = "bf16"
-    runner.kv_cache_mb = 32
-    runner.indexer_mode = "quest"
-    runner.prefill_chunk = 64
-    runner.speculative = False
-    runner.wired_cap_mb = 0
-    runner.encrypt_pages = False
-    runner._owns_tmp = False
-    runner._work_dir = tmp / "work"
-    runner._work_dir.mkdir(parents=True, exist_ok=True)
-    runner._lock = threading.Lock()
-    runner._active_tokens = []
-    runner._active_qwen4_session = None
-    runner._active_generic_caches = None
-    runner._active_generic_engine = None
-    runner._active_generic_kv_path = None
-    runner.is_qwen4 = False
-    runner.shard_index = None
-    runner.engine = None
-    runner.model = model
-    runner.tokenizer = _CharTokenizer()
-    runner.eos_ids = {2}
-    runner.load_s = 0.01
-    return runner
+    return MFlashRunner.from_loaded(
+        model,
+        _CharTokenizer(),
+        model_name="tiny-llama-multiturn",
+        model_spec=str(tmp / "tiny-llama"),
+        kv_dtype="bf16",
+        kv_cache_mb=32,
+        prefill_chunk=64,
+        work_dir=tmp / "work",
+        eos_ids={2},
+    )
 
 
 def test_multiturn_prefix_reuse_and_trim(tmp: Path) -> dict:
@@ -107,17 +90,17 @@ def test_multiturn_prefix_reuse_and_trim(tmp: Path) -> dict:
         srv = make_openai_server(runner, host="127.0.0.1", port=0)
         port = srv.server_address[1]
         th = threading.Thread(target=srv.serve_forever, daemon=True)
+        runner._session_dir = tmp
         th.start()
         try:
-            idx_out = tmp / "saved.idx"
             req_save = urllib.request.Request(
                 f"http://127.0.0.1:{port}/v1/sessions/save",
-                data=json.dumps({"index_path": str(idx_out)}).encode(),
+                data=b"{}",
                 headers={"Content-Type": "application/json"},
             )
             with urllib.request.urlopen(req_save) as r:
                 save_res = json.loads(r.read().decode())
-            assert save_res["saved"] is True and idx_out.exists()
+            assert save_res["saved"] is True and Path(save_res["index_path"]).exists()
 
             req_rst = urllib.request.Request(
                 f"http://127.0.0.1:{port}/v1/sessions/reset",

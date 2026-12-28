@@ -10,6 +10,7 @@
 #import <Metal/Metal.h>
 
 #include "mflashkv_io.h"
+#include "mflashkv_index_io.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -252,7 +253,11 @@ struct MFlashKVEngine {
         while (cur != -1) {
             if (slots[cur].pin_count == 0) {
                 if (slots[cur].valid) {
-                    key_to_slot.erase(slots[cur].key);
+                    auto it = key_to_slot.find(slots[cur].key);
+                    if (it != key_to_slot.end() && it->second == cur) {
+                        key_to_slot.erase(it);
+                    }
+                    slots[cur].valid = false;
                     kv_evictions.fetch_add(1, std::memory_order_relaxed);
                 }
                 lru_detach(cur);
@@ -508,6 +513,7 @@ int mflashkv_put_pages(
                     eng->lru_push_front(slot);
                 } else {
                     eng->key_to_slot.erase(it);
+                    eng->slots[existing].valid = false;
                     slot = eng->alloc_or_evict_slot();
                     if (slot >= 0) {
                         eng->slots[slot].key = key;
@@ -828,69 +834,11 @@ uint64_t mflashkv_eviction_count(MFlashKVEngine* eng) {
 }
 
 int mflashkv_save_session_index(MFlashKVEngine* eng, const char* index_path) {
-    if (!eng || !index_path) return -1;
-    if (::fsync(eng->kv_fd) != 0) return -2;
-
-    std::string tmp_path = std::string(index_path) + ".tmp";
-    int fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    if (fd < 0) return -3;
-
-    std::lock_guard<std::mutex> lk(eng->index_mu);
-    uint32_t hdr[2] = {kHeaderMagic, static_cast<uint32_t>(eng->block_index.size())};
-    if (::write(fd, hdr, sizeof(hdr)) != static_cast<ssize_t>(sizeof(hdr))) {
-        ::close(fd);
-        return -4;
-    }
-    for (const auto& vec : eng->block_index) {
-        uint32_t n = static_cast<uint32_t>(vec.size());
-        if (::write(fd, &n, sizeof(n)) != static_cast<ssize_t>(sizeof(n))) {
-            ::close(fd);
-            return -5;
-        }
-        if (n > 0) {
-            size_t bytes = static_cast<size_t>(n) * sizeof(MFlashBlockIndexEntry);
-            if (::write(fd, vec.data(), bytes) != static_cast<ssize_t>(bytes)) {
-                ::close(fd);
-                return -6;
-            }
-        }
-    }
-    ::fsync(fd);
-    ::close(fd);
-    if (::rename(tmp_path.c_str(), index_path) != 0) return -7;
-    return 0;
+    return mflashkv_detail::save_session_index_impl(eng, index_path, kHeaderMagic);
 }
 
 int mflashkv_load_session_index(MFlashKVEngine* eng, const char* index_path) {
-    if (!eng || !index_path) return -1;
-    int fd = ::open(index_path, O_RDONLY);
-    if (fd < 0) return -2;
-
-    uint32_t hdr[2] = {0, 0};
-    if (::read(fd, hdr, sizeof(hdr)) != static_cast<ssize_t>(sizeof(hdr)) ||
-        hdr[0] != kHeaderMagic || hdr[1] != eng->cfg.num_kv_layers) {
-        ::close(fd);
-        return -3;
-    }
-    std::lock_guard<std::mutex> lk(eng->index_mu);
-    eng->block_index.resize(hdr[1]);
-    for (uint32_t l = 0; l < hdr[1]; ++l) {
-        uint32_t n = 0;
-        if (::read(fd, &n, sizeof(n)) != static_cast<ssize_t>(sizeof(n))) {
-            ::close(fd);
-            return -4;
-        }
-        eng->block_index[l].resize(n);
-        if (n > 0) {
-            size_t bytes = static_cast<size_t>(n) * sizeof(MFlashBlockIndexEntry);
-            if (::read(fd, eng->block_index[l].data(), bytes) != static_cast<ssize_t>(bytes)) {
-                ::close(fd);
-                return -5;
-            }
-        }
-    }
-    ::close(fd);
-    return 0;
+    return mflashkv_detail::load_session_index_impl(eng, index_path, kHeaderMagic);
 }
 
 } // extern "C"

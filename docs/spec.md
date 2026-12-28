@@ -1,4 +1,4 @@
-# mflashkv-mac — Technical Specification & Parity Matrix
+# mlx-nvme (`mflashkv`) — Technical Specification & Parity Matrix
 
 Build order: **Feature complete → Benchmark → Optimise**.
 
@@ -6,9 +6,9 @@ Build order: **Feature complete → Benchmark → Optimise**.
 
 ## §0 CLI & Automation Contract
 
-This section defines the interface contract for every CLI command, runtime module, and verification harness in `mflashkv-mac`.
+This section defines the interface contract for every CLI command, runtime module, and verification harness in `mlx-nvme` (package `mflashkv`).
 
-1. **Single perception act:** `mflashkv status --json` renders hardware memory budget, installed model/indexer presence, active I/O backend (`pread`), and wired-memory cap in one bounded call.
+1. **Single perception act:** `mlx-nvme status --json` renders hardware memory budget, installed model/indexer presence, active I/O backend (`pread`), and wired-memory cap in one bounded call.
 2. **Closed vocabularies and structured output:** Every command supports `--json` and returns one typed verdict from a closed enum:
    - `OK` (exit `0`) — command or check succeeded.
    - `PARITY_FAIL` (exit `10`) — numeric or greedy-token divergence exceeded the parity threshold.
@@ -25,7 +25,7 @@ This section defines the interface contract for every CLI command, runtime modul
    - `L2 Unified Residency` — Fixed-cap wired-memory manager (default 11 GiB): pinned dense/GDN/shared weights + shared LRU KV page pool + per-layer LRU routed-expert pool (with non-blocking speculative staging and no-evict rule).
    - `L3 Lookahead & Selection` — `L−3` residual query projection (`NativeQuery("residual")` via `qwen4-index.safetensors` in native BF16), in-RAM block index (128 B/page), layer `L` exact top-K reselection, and `L+1` training-free MoE router predictor.
    - `L4 Model Runtime` — `Qwen4-35B-A3B` forward pass in MLX (`mlx-lm` `qwen4_exp`) consuming `L1`–`L3` via zero-copy shared Metal buffers.
-   - `L5 CLI & Tool Manifest` — `mflashkv` CLI + `manifest.json`.
+   - `L5 CLI & Tool Manifest` — `mlx-nvme` CLI (`mflashkv` alias) + `manifest.json`.
 6. **Evaluator boundary (fail-closed):** Parity and benchmark verifiers live under `eval/` and compare against an unmodified full-in-memory reference run. Missing references, hash mismatches, or NaN/Inf logits fail closed with `INDETERMINATE` or `PARITY_FAIL`, never `OK`.
 
 ---

@@ -7,9 +7,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from mflashkv import __version__
 from mflashkv.io_engine import MFlashIOEngine, MFlashStats
-
-__version__ = "0.4.0"
 
 __all__ = [
     "__version__",

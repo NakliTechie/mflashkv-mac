@@ -1,7 +1,7 @@
 {
   "schema_version": "1.0",
-  "tool": "mflashkv",
-  "description": "Apple Silicon (Metal) MFlashKV runtime with unified SSD streaming for cold KV pages, PLE n-gram tables, and MoE routed experts.",
+  "tool": "mlx-nvme",
+  "description": "Apple Silicon (Metal) NVMe SSD streaming runtime for MLX models (cold KV pages, PLE n-gram tables, and MoE routed experts).",
   "verdicts": [
     { "code": "OK", "exit_code": 0, "meaning": "Command or check succeeded." },
     { "code": "PARITY_FAIL", "exit_code": 10, "meaning": "Numeric or greedy-token divergence exceeded parity threshold." },
@@ -13,7 +13,7 @@
   "commands": [
     {
       "name": "status",
-      "cli": "mflashkv status [--model-dir <path>] --json",
+      "cli": "mlx-nvme status [--model-dir <path>] --json",
       "purpose": "Single perception act: hardware budget, dylib status, model/indexer presence, and active I/O backend.",
       "delegable": true,
       "idempotent": true,
@@ -21,7 +21,7 @@
     },
     {
       "name": "bench-ssd",
-      "cli": "mflashkv bench-ssd [--expert-kb <N>] [--kv-pages <N>] --json",
+      "cli": "mlx-nvme bench-ssd [--expert-kb <N>] [--kv-pages <N>] --json",
       "purpose": "Run mixed-load SSD contention microbenchmark (pread F_NOCACHE vs. MTLIOCommandQueue) in a single capped temp dir.",
       "delegable": true,
       "idempotent": true,
@@ -29,7 +29,7 @@
     },
     {
       "name": "verify-parity",
-      "cli": "mflashkv verify-parity [--model <path>] [--index <path>] [--wired-cap-mb 11264] [--page-bytes 8192] --json",
+      "cli": "mlx-nvme verify-parity [--model <path>] [--index <path>] [--wired-cap-mb 11264] [--page-bytes 8192] --json",
       "purpose": "Run fail-closed sparse-context parity check against unmodified in-memory KVCache.",
       "delegable": true,
       "idempotent": true,
@@ -37,7 +37,7 @@
     },
     {
       "name": "benchmark",
-      "cli": "mflashkv benchmark --split <dev|lockbox> [--model <path>] [--index <path>] --json",
+      "cli": "mlx-nvme benchmark --split <dev|lockbox> [--model <path>] [--index <path>] --json",
       "purpose": "Run locked dev or lockbox throughput, latency, peak-RAM, and needle retrieval benchmark.",
       "delegable": true,
       "idempotent": true,
@@ -45,7 +45,7 @@
     },
     {
       "name": "generate",
-      "cli": "mflashkv generate --model <path> --prompt <text> [--kv-dtype bf16|fp8] [--indexer trained|quest] [--speculative] [--encrypt-kv] [--json]",
+      "cli": "mlx-nvme generate --model <path> --prompt <text> [--kv-dtype bf16|fp8] [--indexer trained|quest] [--speculative] [--encrypt-kv] [--session-dir <dir>] [--session-id <id>] [--no-cpp-ops] [--json]",
       "purpose": "Generate text using Qwen4 or any mlx-lm GQA model with NVMe-paged KV cache.",
       "delegable": true,
       "idempotent": true,
@@ -53,8 +53,8 @@
     },
     {
       "name": "serve",
-      "cli": "mflashkv serve --model <path> [--host 127.0.0.1] [--port 8080] [--kv-dtype bf16|fp8] [--indexer trained|quest] [--encrypt-kv]",
-      "purpose": "Start a local OpenAI-compatible HTTP server (/v1/models, /v1/chat/completions with streaming).",
+      "cli": "mlx-nvme serve --model <path> [--host 127.0.0.1] [--port 8080] [--kv-dtype bf16|fp8] [--indexer trained|quest] [--speculative] [--encrypt-kv] [--session-dir <dir>] [--max-sessions 4] [--no-cpp-ops] [--json]",
+      "purpose": "Start a local OpenAI-compatible HTTP server (/health, /v1/models, /v1/chat/completions, GET /v1/sessions, POST /v1/sessions/save, POST /v1/sessions/reset).",
       "delegable": false,
       "idempotent": false,
       "status": "implemented"

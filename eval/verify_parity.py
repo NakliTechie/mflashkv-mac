@@ -21,7 +21,6 @@ import time
 from pathlib import Path
 
 import mlx.core as mx
-import numpy as np
 
 from mflashkv.io_engine import MFlashIOEngine
 from mflashkv.runtime import MFlashKVSession, load_mflashkv_model
@@ -174,30 +173,45 @@ def run_parity_check(
                 text_ref = tokenizer.decode(gen_ref)
 
                 max_logit_diff = float(mx.max(mx.abs(first_logits_ssd - first_logits_ref)).item())
+                ssd_finite = bool(mx.all(mx.isfinite(first_logits_ssd)).item())
+                ref_finite = bool(mx.all(mx.isfinite(first_logits_ref)).item())
                 min_len = min(len(gen_ssd), len(gen_ref))
                 greedy_match_count = sum(a == b for a, b in zip(gen_ssd[:min_len], gen_ref[:min_len]))
                 peak_mb = round(mx.get_peak_memory() / (1024 * 1024), 1)
                 st = eng.stats()
                 recall = session.lookahead.metrics.recall
+                logit_tol = 0.05 if page_bytes == 8192 else 0.5
 
                 verdict = "OK"
                 summary = (
-                    f"Sparse {len(prompt_ids)}-tok parity passed: needle={needle_found}, "
-                    f"greedy={greedy_match_count}/{decode_steps}, recall={recall:.4f}, peak={peak_mb} MiB."
+                    f"KV-storage {len(prompt_ids)}-tok parity passed: needle={needle_found}, "
+                    f"greedy={greedy_match_count}/{min_len}, max_logit_diff={max_logit_diff:.5f}, "
+                    f"recall={recall:.4f}, peak={peak_mb} MiB."
                 )
                 if peak_mb > wired_cap_mb:
                     verdict = "OOM_CAP_BREACH"
                     summary = f"Peak memory {peak_mb} MiB exceeded cap {wired_cap_mb} MiB."
+                elif not (ssd_finite and ref_finite) or max_logit_diff != max_logit_diff:
+                    verdict = "PARITY_FAIL"
+                    summary = f"Non-finite logits detected (ssd_finite={ssd_finite}, ref_finite={ref_finite})."
                 elif not needle_found:
                     verdict = "PARITY_FAIL"
                     summary = f"Needle {needle_code} missing from SSD output: {text_ssd!r} (ref: {text_ref!r})"
+                elif len(gen_ssd) != len(gen_ref) or greedy_match_count != min_len:
+                    verdict = "PARITY_FAIL"
+                    summary = f"Greedy token divergence: matched {greedy_match_count}/{min_len} (ssd={len(gen_ssd)}, ref={len(gen_ref)})."
+                elif max_logit_diff > logit_tol:
+                    verdict = "PARITY_FAIL"
+                    summary = f"Max logit diff {max_logit_diff:.5f} exceeded tolerance {logit_tol}."
 
                 return {
                     "verdict": verdict,
                     "summary": summary,
+                    "parity_scope": "kv_storage_parity_same_model",
                     "load_s": load_s,
                     "prompt_tokens": len(prompt_ids),
                     "decode_tokens": len(gen_ssd),
+                    "decode_tok_s": round(max(0, len(gen_ssd) - 1) / max(decode_s, 1e-6), 2),
                     "needle_code": needle_code,
                     "needle_found_ssd": needle_found,
                     "needle_found_ref": needle_code in text_ref,

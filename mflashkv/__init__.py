@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+from importlib.metadata import PackageNotFoundError, version as _pkg_version
+
 from mflashkv.io_engine import BlockIndexEntry, MFlashIOEngine, MFlashStats
 
-__version__ = "0.3.0"
+try:
+    __version__ = _pkg_version("mlx-nvme")
+except PackageNotFoundError:
+    __version__ = "0.4.0"
 
 __all__ = [
     "BlockIndexEntry",

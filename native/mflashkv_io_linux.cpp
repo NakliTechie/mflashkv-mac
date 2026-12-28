@@ -8,6 +8,7 @@
 //   (add -DMFLASHKV_USE_IO_URING -luring when liburing-dev is installed)
 
 #include "mflashkv_io.h"
+#include "mflashkv_index_io.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -68,12 +69,16 @@ struct PageKeyHash {
     }
 };
 
+struct TicketState;
+
 struct CacheSlot {
     PageKey key{0, 0};
     bool valid = false;
+    bool loading = false;
     uint32_t pin_count = 0;
     int32_t prev = -1;
     int32_t next = -1;
+    std::shared_ptr<TicketState> inflight_ticket;
 };
 
 struct TicketState {
@@ -81,6 +86,7 @@ struct TicketState {
     std::condition_variable cv;
     std::atomic<uint32_t> remaining{0};
     std::atomic<int> error{0};
+    std::vector<std::shared_ptr<TicketState>> deps;
 };
 
 struct IOJob {
@@ -91,6 +97,7 @@ struct IOJob {
     std::shared_ptr<TicketState> ticket;
     bool is_kv = true;
     bool is_ple = false;
+    int32_t cache_slot = -1;
 };
 
 } // namespace
@@ -209,16 +216,40 @@ struct MFlashKVEngine {
 
 #ifdef MFLASHKV_USE_IO_URING
             if (have_ring && batch.size() > 1) {
+                size_t queued = 0;
                 for (size_t i = 0; i < batch.size(); ++i) {
                     struct io_uring_sqe* sqe = io_uring_get_sqe(&ring);
+                    if (!sqe) {
+                        batch[i].ticket->error.store(-1, std::memory_order_relaxed);
+                        if (batch[i].ticket->remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                            std::lock_guard<std::mutex> tlk(batch[i].ticket->mu);
+                            batch[i].ticket->cv.notify_all();
+                        }
+                        continue;
+                    }
                     io_uring_prep_read(sqe, batch[i].fd, batch[i].dst,
                                        static_cast<unsigned>(batch[i].size), batch[i].offset);
                     io_uring_sqe_set_data(sqe, reinterpret_cast<void*>(i));
+                    ++queued;
                 }
-                io_uring_submit(&ring);
-                for (size_t c = 0; c < batch.size(); ++c) {
+                int sub = (queued > 0) ? io_uring_submit(&ring) : 0;
+                if (sub < 0) {
+                    for (auto& job : batch) {
+                        job.ticket->error.store(sub, std::memory_order_relaxed);
+                        if (job.ticket->remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                            std::lock_guard<std::mutex> tlk(job.ticket->mu);
+                            job.ticket->cv.notify_all();
+                        }
+                    }
+                    continue;
+                }
+                for (int c = 0; c < sub; ++c) {
                     struct io_uring_cqe* cqe = nullptr;
-                    io_uring_wait_cqe(&ring, &cqe);
+                    int wrc = io_uring_wait_cqe(&ring, &cqe);
+                    if (wrc < 0 || !cqe) {
+                        for (auto& job : batch) job.ticket->error.store(-1, std::memory_order_relaxed);
+                        break;
+                    }
                     size_t idx = reinterpret_cast<size_t>(io_uring_cqe_get_data(cqe));
                     int res = cqe->res;
                     io_uring_cqe_seen(&ring, cqe);
@@ -241,7 +272,8 @@ struct MFlashKVEngine {
             for (auto& job : batch) {
                 ssize_t r = ::pread(job.fd, job.dst, static_cast<size_t>(job.size),
                                     static_cast<off_t>(job.offset));
-                if (r != static_cast<ssize_t>(job.size)) {
+                bool ok = (r == static_cast<ssize_t>(job.size));
+                if (!ok) {
                     job.ticket->error.store(-1, std::memory_order_relaxed);
                 } else {
 #ifdef POSIX_FADV_DONTNEED
@@ -251,6 +283,21 @@ struct MFlashKVEngine {
                     if (job.is_kv) kv_bytes_read.fetch_add(job.size, std::memory_order_relaxed);
                     else if (job.is_ple) ple_bytes_read.fetch_add(job.size, std::memory_order_relaxed);
                     else expert_bytes_read.fetch_add(job.size, std::memory_order_relaxed);
+                }
+                if (job.is_kv && job.cache_slot >= 0) {
+                    std::lock_guard<std::mutex> clk(cache_mu);
+                    auto& sl = slots[job.cache_slot];
+                    if (sl.inflight_ticket == job.ticket) {
+                        sl.loading = false;
+                        sl.inflight_ticket.reset();
+                        if (!ok) {
+                            auto it = key_to_slot.find(sl.key);
+                            if (it != key_to_slot.end() && it->second == job.cache_slot) {
+                                key_to_slot.erase(it);
+                            }
+                            sl.valid = false;
+                        }
+                    }
                 }
                 if (job.ticket->remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) {
                     std::lock_guard<std::mutex> tlk(job.ticket->mu);
@@ -269,6 +316,10 @@ extern "C" {
 MFlashKVEngine* mflashkv_create(const MFlashKVConfig* cfg) {
     if (!cfg || !cfg->kv_store_path || cfg->num_kv_layers == 0 ||
         cfg->page_bytes == 0 || cfg->cache_capacity_pages == 0) {
+        return nullptr;
+    }
+    // Fail closed: Linux backend does not yet implement AES-256-CTR page encryption (H3)
+    if (cfg->encrypt_pages != 0) {
         return nullptr;
     }
     auto* eng = new MFlashKVEngine();
@@ -370,14 +421,30 @@ int mflashkv_put_pages(
         auto it = eng->key_to_slot.find(key);
         int32_t slot = -1;
         if (it != eng->key_to_slot.end()) {
-            slot = it->second;
-            eng->lru_detach(slot);
-            eng->lru_push_front(slot);
+            int32_t existing = it->second;
+            if (eng->slots[existing].pin_count == 0 && !eng->slots[existing].loading) {
+                slot = existing;
+                eng->lru_detach(slot);
+                eng->lru_push_front(slot);
+            } else {
+                eng->key_to_slot.erase(it);
+                eng->slots[existing].valid = false;
+                slot = eng->alloc_or_evict_slot();
+                if (slot >= 0) {
+                    eng->slots[slot].key = key;
+                    eng->slots[slot].valid = true;
+                    eng->slots[slot].loading = false;
+                    eng->slots[slot].inflight_ticket.reset();
+                    eng->key_to_slot[key] = slot;
+                }
+            }
         } else {
             slot = eng->alloc_or_evict_slot();
             if (slot >= 0) {
                 eng->slots[slot].key = key;
                 eng->slots[slot].valid = true;
+                eng->slots[slot].loading = false;
+                eng->slots[slot].inflight_ticket.reset();
                 eng->key_to_slot[key] = slot;
             }
         }
@@ -426,6 +493,7 @@ uint64_t mflashkv_prefetch_kv_async(
     MFlashKVEngine* eng, uint32_t layer_slot, const uint32_t* page_ids,
     uint32_t count, int32_t* out_cache_slots) {
     if (!eng || layer_slot >= eng->cfg.num_kv_layers || !page_ids || !out_cache_slots || count == 0) return 0;
+    auto tstate = std::make_shared<TicketState>();
     std::vector<IOJob> misses;
     misses.reserve(count);
     {
@@ -439,12 +507,17 @@ uint64_t mflashkv_prefetch_kv_async(
                 eng->lru_detach(s);
                 eng->lru_push_front(s);
                 out_cache_slots[i] = s;
+                if (eng->slots[s].loading && eng->slots[s].inflight_ticket) {
+                    tstate->deps.push_back(eng->slots[s].inflight_ticket);
+                }
                 eng->kv_hits.fetch_add(1, std::memory_order_relaxed);
             } else {
                 int32_t s = eng->alloc_or_evict_slot();
                 if (s < 0) { out_cache_slots[i] = -1; continue; }
                 eng->slots[s].key = key;
                 eng->slots[s].valid = true;
+                eng->slots[s].loading = true;
+                eng->slots[s].inflight_ticket = tstate;
                 eng->slots[s].pin_count++;
                 eng->key_to_slot[key] = s;
                 out_cache_slots[i] = s;
@@ -455,13 +528,14 @@ uint64_t mflashkv_prefetch_kv_async(
                 job.offset = eng->page_file_offset(layer_slot, page_ids[i]);
                 job.size = eng->cfg.page_bytes;
                 job.dst = eng->pool_ptr + static_cast<size_t>(s) * eng->cfg.page_bytes;
+                job.ticket = tstate;
                 job.is_kv = true;
+                job.cache_slot = s;
                 misses.push_back(job);
             }
         }
     }
-    if (misses.empty()) return 0;
-    auto tstate = std::make_shared<TicketState>();
+    if (misses.empty() && tstate->deps.empty()) return 0;
     tstate->remaining.store(static_cast<uint32_t>(misses.size()), std::memory_order_relaxed);
     uint64_t tid = 0;
     {
@@ -582,47 +656,11 @@ uint64_t mflashkv_eviction_count(MFlashKVEngine* eng) {
 }
 
 int mflashkv_save_session_index(MFlashKVEngine* eng, const char* index_path) {
-    if (!eng || !index_path) return -1;
-    if (::fsync(eng->kv_fd) != 0) return -2;
-    std::string tmp_path = std::string(index_path) + ".tmp";
-    int fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    if (fd < 0) return -3;
-    std::lock_guard<std::mutex> lk(eng->index_mu);
-    uint32_t hdr[2] = {kHeaderMagic, static_cast<uint32_t>(eng->block_index.size())};
-    if (::write(fd, hdr, sizeof(hdr)) != static_cast<ssize_t>(sizeof(hdr))) { ::close(fd); return -4; }
-    for (const auto& vec : eng->block_index) {
-        uint32_t n = static_cast<uint32_t>(vec.size());
-        if (::write(fd, &n, sizeof(n)) != static_cast<ssize_t>(sizeof(n))) { ::close(fd); return -5; }
-        if (n > 0) {
-            size_t bytes = static_cast<size_t>(n) * sizeof(MFlashBlockIndexEntry);
-            if (::write(fd, vec.data(), bytes) != static_cast<ssize_t>(bytes)) { ::close(fd); return -6; }
-        }
-    }
-    ::fsync(fd);
-    ::close(fd);
-    return (::rename(tmp_path.c_str(), index_path) == 0) ? 0 : -7;
+    return mflashkv_detail::save_session_index_impl(eng, index_path, kHeaderMagic);
 }
 
 int mflashkv_load_session_index(MFlashKVEngine* eng, const char* index_path) {
-    if (!eng || !index_path) return -1;
-    int fd = ::open(index_path, O_RDONLY);
-    if (fd < 0) return -2;
-    uint32_t hdr[2] = {0, 0};
-    if (::read(fd, hdr, sizeof(hdr)) != static_cast<ssize_t>(sizeof(hdr)) ||
-        hdr[0] != kHeaderMagic || hdr[1] != eng->cfg.num_kv_layers) { ::close(fd); return -3; }
-    std::lock_guard<std::mutex> lk(eng->index_mu);
-    eng->block_index.resize(hdr[1]);
-    for (uint32_t l = 0; l < hdr[1]; ++l) {
-        uint32_t n = 0;
-        if (::read(fd, &n, sizeof(n)) != static_cast<ssize_t>(sizeof(n))) { ::close(fd); return -4; }
-        eng->block_index[l].resize(n);
-        if (n > 0) {
-            size_t bytes = static_cast<size_t>(n) * sizeof(MFlashBlockIndexEntry);
-            if (::read(fd, eng->block_index[l].data(), bytes) != static_cast<ssize_t>(bytes)) { ::close(fd); return -5; }
-        }
-    }
-    ::close(fd);
-    return 0;
+    return mflashkv_detail::load_session_index_impl(eng, index_path, kHeaderMagic);
 }
 
 } // extern "C"

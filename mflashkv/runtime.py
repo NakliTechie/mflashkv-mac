@@ -25,8 +25,6 @@ try:
 except ImportError:
     _CPP_OPS = None
 
-_EMPTY_TAIL = mx.zeros((0, 2, 256), dtype=mx.bfloat16)
-
 
 def load_mflashkv_model(
     model_dir: str | Path,
@@ -85,6 +83,21 @@ def load_mflashkv_model(
         resident_weights[name] = raw_bytes_to_mlx(raw, info.dtype, info.shape)
 
     sanitized = model.sanitize(resident_weights)
+    expected_keys = {k for k, _ in __import__("mlx.utils", fromlist=["tree_flatten"]).tree_flatten(model.parameters())}
+    missing = expected_keys - set(sanitized.keys())
+    unexpected_missing = [
+        k
+        for k in sorted(missing)
+        if not (
+            (offload_ple and ".ple_embedding.ngram_embedding." in k)
+            or (offload_experts and ".mlp.switch_mlp." in k)
+            or k.startswith(("mtp.", "model.mtp.", "model.visual.", "visual.", "vision_tower."))
+        )
+    ]
+    if unexpected_missing:
+        raise RuntimeError(
+            f"Missing {len(unexpected_missing)} resident model weights: {unexpected_missing[:5]}"
+        )
     model.load_weights(list(sanitized.items()), strict=False)
 
     # Wire SSD PLE streamer
@@ -192,7 +205,7 @@ class MFlashKVSession:
         self.engine = engine
         self.enable_lookahead = enable_lookahead and (indexer_mode == "trained")
         self.indexer_mode = indexer_mode
-        self.lookahead = LookaheadController(engine, lead=3)
+        self.lookahead = LookaheadController(engine)
 
         if hasattr(mx, "set_wired_limit"):
             if wired_cap_mb is not None and wired_cap_mb > 0:
