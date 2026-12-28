@@ -38,10 +38,12 @@ def _emit(payload: dict, as_json: bool) -> int:
 
 
 def cmd_status(args: argparse.Namespace) -> int:
+    from mflashkv.io_engine import _default_lib_path
+
     model_root = Path(args.model_dir) if getattr(args, "model_dir", None) else DEFAULT_MODEL_ROOT
     index_path = model_root / "weights" / "qwen4-index.safetensors"
     model_dir = model_root / "qwen4-35b-a3b-4bit"
-    dylib_path = REPO_ROOT / "build" / "libmflashkv_io.dylib"
+    dylib_path = _default_lib_path()
     bench_bin = REPO_ROOT / "build" / "ssd_microbench"
 
     model_shards = sorted(model_dir.glob("model-*.safetensors")) if model_dir.exists() else []
@@ -231,10 +233,10 @@ def cmd_serve(args: argparse.Namespace) -> int:
                 "summary": str(exc),
                 "remedy": (
                     "Download Qwen4-35B-A3B-4bit per README.md, or pass any mlx-lm Hugging Face model "
-                    "(e.g. mflashkv serve --model mlx-community/Qwen3-4B-4bit --port 8080)."
+                    "(e.g. mlx-nvme serve --model mlx-community/Qwen3-4B-4bit --port 8080)."
                 ),
             },
-            as_json=False,
+            as_json=getattr(args, "json", False),
         )
     srv = make_openai_server(runner, host=args.host, port=args.port)
     print(
@@ -323,10 +325,21 @@ def main(argv: list[str] | None = None) -> int:
     p_srv.add_argument("--session-dir", default=None, help="Directory for persistent NVMe KV sessions across restarts")
     p_srv.add_argument("--max-sessions", type=int, default=4, help="Max concurrent in-RAM NVMe KV sessions before LRU disk swap")
     p_srv.add_argument("--no-cpp-ops", action="store_true", help="Disable C++20 MLX ops in GenericSSDKVCache (v0.3 Python fallback)")
+    p_srv.add_argument("--json", action="store_true", help="Emit machine-readable JSON on startup errors")
     p_srv.set_defaults(func=cmd_serve)
 
     args = parser.parse_args(argv)
-    return args.func(args)
+    try:
+        return args.func(args)
+    except Exception as exc:
+        return _emit(
+            {
+                "verdict": "INDETERMINATE",
+                "summary": f"{type(exc).__name__}: {exc}",
+                "remedy": "Check arguments and environment, or run `mlx-nvme status --json`.",
+            },
+            as_json=bool(getattr(args, "json", False)),
+        )
 
 
 if __name__ == "__main__":

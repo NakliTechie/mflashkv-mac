@@ -45,34 +45,17 @@ def _make_tiny_llama_runner(tmp: Path) -> MFlashRunner:
     model = llama.Model(args)
     mx.eval(model.parameters())
 
-    runner = MFlashRunner.__new__(MFlashRunner)
-    runner.model_spec = str(tmp / "tiny-llama")
-    runner.model_dir = tmp / "tiny-llama"
-    runner.model_name = "tiny-llama-multiturn"
-    runner.kv_dtype = "bf16"
-    runner.kv_cache_mb = 32
-    runner.indexer_mode = "quest"
-    runner.prefill_chunk = 64
-    runner.speculative = False
-    runner.wired_cap_mb = 0
-    runner.encrypt_pages = False
-    runner._owns_tmp = False
-    runner._work_dir = tmp / "work"
-    runner._work_dir.mkdir(parents=True, exist_ok=True)
-    runner._lock = threading.Lock()
-    runner._active_tokens = []
-    runner._active_qwen4_session = None
-    runner._active_generic_caches = None
-    runner._active_generic_engine = None
-    runner._active_generic_kv_path = None
-    runner.is_qwen4 = False
-    runner.shard_index = None
-    runner.engine = None
-    runner.model = model
-    runner.tokenizer = _CharTokenizer()
-    runner.eos_ids = {2}
-    runner.load_s = 0.01
-    return runner
+    return MFlashRunner.from_loaded(
+        model,
+        _CharTokenizer(),
+        model_name="tiny-llama-multiturn",
+        model_spec=str(tmp / "tiny-llama"),
+        kv_dtype="bf16",
+        kv_cache_mb=32,
+        prefill_chunk=64,
+        work_dir=tmp / "work",
+        eos_ids={2},
+    )
 
 
 def test_multiturn_prefix_reuse_and_trim(tmp: Path) -> dict:

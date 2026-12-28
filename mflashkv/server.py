@@ -75,15 +75,46 @@ def _validate_sid(sid: str | None, allow_all: bool = False) -> str:
 
 
 @dataclass
+class _Qwen4BackendState:
+    session: MFlashKVSession
+    kv_engine: MFlashIOEngine
+
+
+@dataclass
+class _GenericBackendState:
+    caches: list[GenericSSDKVCache]
+    engine: MFlashIOEngine
+
+
+@dataclass
 class _SessionSlot:
     session_id: str
+    backend: _Qwen4BackendState | _GenericBackendState
     tokens: list[int] = field(default_factory=list)
     checkpoint_gen: int = 0
-    qwen4_session: MFlashKVSession | None = None
-    qwen4_kv_engine: MFlashIOEngine | None = None
-    generic_caches: list[GenericSSDKVCache] | None = None
-    generic_engine: MFlashIOEngine | None = None
     kv_path: Path | None = None
+
+
+def _detect_is_qwen4(model_spec: str, model_dir: Path) -> bool:
+    """Resolve local or Hugging Face config.json to decide Qwen4 vs generic mlx-lm runner."""
+    cfg_path = model_dir / "config.json"
+    if cfg_path.exists():
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        return str(cfg.get("model_type", "")).lower() in ("qwen4_moe", "qwen4_exp")
+    if model_spec.count("/") == 1 and not model_spec.startswith((".", "/", "~")):
+        try:
+            from huggingface_hub import hf_hub_download
+
+            downloaded = Path(hf_hub_download(repo_id=model_spec, filename="config.json"))
+            cfg = json.loads(downloaded.read_text(encoding="utf-8"))
+            return str(cfg.get("model_type", "")).lower() in ("qwen4_moe", "qwen4_exp")
+        except Exception:
+            return False
+    raise FileNotFoundError(
+        f"Model directory not found: {model_spec}. "
+        "Pass a local model path, set MFLASHKV_MODEL_DIR, or pass a Hugging Face repo ID "
+        "(e.g. --model mlx-community/Qwen3-4B-4bit)."
+    )
 
 
 class MFlashRunner:
@@ -136,19 +167,35 @@ class MFlashRunner:
         self._lock = threading.Lock()
         self._sessions: OrderedDict[str, _SessionSlot] = OrderedDict()
 
-        cfg_path = self.model_dir / "config.json"
-        if cfg_path.exists():
-            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
-            mtype = str(cfg.get("model_type", "")).lower()
-            self.is_qwen4 = mtype in ("qwen4_moe", "qwen4_exp")
-        elif self.model_spec.count("/") == 1 and not self.model_spec.startswith((".", "/", "~")):
-            self.is_qwen4 = False
-        else:
-            raise FileNotFoundError(
-                f"Model directory not found: {self.model_spec}. "
-                "Pass a local model path, set MFLASHKV_MODEL_DIR, or pass a Hugging Face repo ID "
-                "(e.g. --model mlx-community/Qwen3-4B-4bit)."
-            )
+        self.is_qwen4 = _detect_is_qwen4(self.model_spec, self.model_dir)
+
+        if self._session_dir is not None:
+            if self.is_qwen4:
+                raise ValueError(
+                    "--session-dir persistent disk resume is not supported for Qwen4 models yet; "
+                    "omit --session-dir or use a generic mlx-lm GQA model."
+                )
+            if self.encrypt_pages:
+                raise ValueError(
+                    "--session-dir cannot be combined with --encrypt-kv (ephemeral AES keys are "
+                    "crypto-shredded on exit); disable one of the two flags."
+                )
+
+        if not self.is_qwen4:
+            if self.speculative:
+                raise ValueError(
+                    "--speculative is only supported for Qwen4 models; omit --speculative for generic mlx-lm models."
+                )
+            if self.wired_cap_mb > 0:
+                _LOG.warning(
+                    "--wired-cap-mb=%d is ignored for generic mlx-lm models (Qwen4-only).",
+                    self.wired_cap_mb,
+                )
+            if self.indexer_mode == "trained":
+                _LOG.warning(
+                    "Generic mlx-lm models use training-free Quest indexing; overriding --indexer trained -> quest."
+                )
+                self.indexer_mode = "quest"
 
         self.shard_index = None
         self.engine: MFlashIOEngine | None = None
@@ -199,29 +246,72 @@ class MFlashRunner:
             self.eos_ids = {int(eos)}
         self.load_s = round(time.perf_counter() - t0, 2)
 
-    def _ensure_v04_attrs(self) -> None:
-        if not hasattr(self, "_sessions"):
-            self._sessions = OrderedDict()
-        if not hasattr(self, "max_sessions"):
-            self.max_sessions = 4
-        if not hasattr(self, "_session_dir"):
-            self._session_dir = None
-        if not hasattr(self, "use_cpp_ops"):
-            self.use_cpp_ops = True
-        if not hasattr(self, "kv_cache_mb"):
-            self.kv_cache_mb = 512
+    @classmethod
+    def from_loaded(
+        cls,
+        model: Any,
+        tokenizer: Any,
+        *,
+        model_name: str = "loaded-model",
+        model_spec: str | None = None,
+        kv_dtype: str = "bf16",
+        kv_cache_mb: int = 32,
+        indexer_mode: str = "quest",
+        prefill_chunk: int = 64,
+        encrypt_pages: bool = False,
+        session_dir: str | Path | None = None,
+        work_dir: str | Path | None = None,
+        max_sessions: int = 4,
+        use_cpp_ops: bool = True,
+        eos_ids: set[int] | None = None,
+    ) -> "MFlashRunner":
+        """Construct an MFlashRunner directly from an in-memory model and tokenizer (tests/embedding)."""
+        r = cls.__new__(cls)
+        r.model_spec = model_spec or model_name
+        r.model_dir = Path(model_name)
+        r.model_name = model_name
+        r.kv_dtype = kv_dtype
+        r.kv_cache_mb = kv_cache_mb
+        r.indexer_mode = indexer_mode
+        r.prefill_chunk = prefill_chunk
+        r.speculative = False
+        r.wired_cap_mb = 0
+        r.encrypt_pages = encrypt_pages
+        r.max_sessions = max(1, int(max_sessions))
+        r.use_cpp_ops = bool(use_cpp_ops)
+        r.is_qwen4 = False
+        r.shard_index = None
+        r.engine = None
+        r.model = model
+        r.tokenizer = tokenizer
+        if eos_ids is not None:
+            r.eos_ids = set(eos_ids)
+        else:
+            eos = getattr(tokenizer, "eos_token_id", None)
+            r.eos_ids = {int(x) for x in eos} if isinstance(eos, list) else ({int(eos)} if eos is not None else set())
+        r.load_s = 0.01
+        r._lock = threading.Lock()
+        r._sessions = OrderedDict()
+        if session_dir is not None:
+            r._session_dir = Path(session_dir)
+            r._session_dir.mkdir(parents=True, exist_ok=True)
+            r._work_dir = r._session_dir
+            r._owns_tmp = False
+        elif work_dir is not None:
+            r._session_dir = None
+            r._work_dir = Path(work_dir)
+            r._work_dir.mkdir(parents=True, exist_ok=True)
+            r._owns_tmp = False
+        else:
+            r._session_dir = None
+            r._work_dir = Path(tempfile.mkdtemp(prefix="mflashkv_run_"))
+            r._owns_tmp = True
+        return r
 
     @property
     def _active_tokens(self) -> list[int]:
-        self._ensure_v04_attrs()
         slot = self._sessions.get("default")
         return slot.tokens if slot is not None else []
-
-    @_active_tokens.setter
-    def _active_tokens(self, value: list[int]) -> None:
-        self._ensure_v04_attrs()
-        if "default" in self._sessions:
-            self._sessions["default"].tokens = list(value)
 
     def _model_fingerprint(self) -> str:
         """Stable model + cache-geometry fingerprint so incompatible checkpoints never load."""
@@ -251,18 +341,17 @@ class MFlashRunner:
             self._session_dir is None
             or self.is_qwen4
             or self.encrypt_pages
-            or slot.generic_engine is None
-            or slot.generic_caches is None
+            or not isinstance(slot.backend, _GenericBackendState)
         ):
             return False
         kv_path, idx_path, meta_path, scales_path = self._session_paths(slot.session_id)
         slot.checkpoint_gen += 1
         gen = slot.checkpoint_gen
-        slot.generic_engine.save_session_index(idx_path)
+        slot.backend.engine.save_session_index(idx_path)
 
         npz_dict: dict[str, np.ndarray] = {"checkpoint_gen": np.array([gen], dtype=np.int64)}
         layer_meta: list[dict[str, Any]] = []
-        for i, cache in enumerate(slot.generic_caches):
+        for i, cache in enumerate(slot.backend.caches):
             st = cache.export_state()
             npz_dict[f"scales_{i}"] = st["scales"]
             has_tail = "tail_k" in st and st["tail_k"] is not None
@@ -382,10 +471,9 @@ class MFlashRunner:
                     cache.restore_state(st)
             return _SessionSlot(
                 session_id=sid,
+                backend=_GenericBackendState(caches=caches, engine=eng),
                 tokens=[int(t) for t in meta["tokens"]],
                 checkpoint_gen=int(meta.get("checkpoint_gen", 0)),
-                generic_caches=caches,
-                generic_engine=eng,
                 kv_path=kv_path,
             )
         except (OSError, ValueError, KeyError, json.JSONDecodeError) as exc:
@@ -397,14 +485,10 @@ class MFlashRunner:
 
     def _close_slot(self, slot: _SessionSlot, remove_files: bool = False) -> None:
         slot.tokens = []
-        slot.qwen4_session = None
-        if slot.qwen4_kv_engine is not None:
-            slot.qwen4_kv_engine.close()
-            slot.qwen4_kv_engine = None
-        slot.generic_caches = None
-        if slot.generic_engine is not None:
-            slot.generic_engine.close()
-            slot.generic_engine = None
+        if isinstance(slot.backend, _Qwen4BackendState):
+            slot.backend.kv_engine.close()
+        elif isinstance(slot.backend, _GenericBackendState):
+            slot.backend.engine.close()
         if remove_files:
             if slot.kv_path is not None:
                 slot.kv_path.unlink(missing_ok=True)
@@ -456,7 +540,6 @@ class MFlashRunner:
 
     def reset_session(self, session_id: str | None = "default") -> None:
         """Discard one session (or all active and persisted sessions if session_id == 'all')."""
-        self._ensure_v04_attrs()
         sid = _validate_sid(session_id, allow_all=True)
         if sid == "all":
             for slot in list(self._sessions.values()):
@@ -479,13 +562,12 @@ class MFlashRunner:
         self, index_path: str | Path | None = None, session_id: str = "default"
     ) -> dict[str, Any]:
         """Atomically persist a session's KV block index and fsync the NVMe backing store."""
-        self._ensure_v04_attrs()
         sid = _validate_sid(session_id)
         slot = self._sessions.get(sid)
         if slot is None:
             raise RuntimeError(f"No active KV session '{sid}' to save.")
-        if self.is_qwen4:
-            q_eng = slot.qwen4_kv_engine or self.engine
+        if isinstance(slot.backend, _Qwen4BackendState):
+            q_eng = slot.backend.kv_engine or self.engine
             if q_eng is None or index_path is None:
                 raise RuntimeError("index_path is required to save a Qwen4 session.")
             q_eng.save_session_index(index_path)
@@ -496,8 +578,7 @@ class MFlashRunner:
                 "cached_tokens": len(slot.tokens),
             }
         if index_path is not None:
-            assert slot.generic_engine is not None
-            slot.generic_engine.save_session_index(index_path)
+            slot.backend.engine.save_session_index(index_path)
         persisted = self._persist_slot_to_disk(slot)
         if index_path is None and not persisted:
             raise RuntimeError(
@@ -551,7 +632,6 @@ class MFlashRunner:
         session_id: str = "default",
     ) -> Iterator[tuple[str, dict[str, Any] | None]]:
         """Yield (text_delta, None) per step, then ("", final_stats) on completion."""
-        self._ensure_v04_attrs()
         sid = _validate_sid(session_id)
         with self._lock:
             prompt_ids = self._encode(prompt)
@@ -593,11 +673,11 @@ class MFlashRunner:
                 if (
                     reuse_session
                     and slot is not None
-                    and slot.qwen4_session is not None
+                    and isinstance(slot.backend, _Qwen4BackendState)
                     and lcp > 0
                     and lcp == len(active_tokens)
                 ):
-                    session = slot.qwen4_session
+                    session = slot.backend.session
                     cached_prefix = lcp
                 else:
                     if slot is not None:
@@ -625,8 +705,7 @@ class MFlashRunner:
                     )
                     slot = _SessionSlot(
                         session_id=sid,
-                        qwen4_session=session,
-                        qwen4_kv_engine=q_kv_eng,
+                        backend=_Qwen4BackendState(session=session, kv_engine=q_kv_eng),
                         kv_path=q_kv_path,
                     )
                     self._sessions[sid] = slot
@@ -704,8 +783,13 @@ class MFlashRunner:
                 if lcp == n_prompt and lcp > 0:
                     lcp -= 1
 
-                if reuse_session and slot is not None and slot.generic_caches is not None and lcp > 0:
-                    caches = slot.generic_caches
+                if (
+                    reuse_session
+                    and slot is not None
+                    and isinstance(slot.backend, _GenericBackendState)
+                    and lcp > 0
+                ):
+                    caches = slot.backend.caches
                     drop = len(active_tokens) - lcp
                     if drop > 0:
                         for c in caches:
@@ -730,8 +814,7 @@ class MFlashRunner:
                     )
                     slot = _SessionSlot(
                         session_id=sid,
-                        generic_caches=caches,
-                        generic_engine=eng,
+                        backend=_GenericBackendState(caches=caches, engine=eng),
                         kv_path=kv_path,
                     )
                     self._sessions[sid] = slot
@@ -843,7 +926,6 @@ def make_openai_server(
             self.wfile.write(raw)
 
         def do_GET(self) -> None:
-            runner._ensure_v04_attrs()
             if self.path == "/health":
                 with runner._lock:
                     health = {

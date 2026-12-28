@@ -60,33 +60,17 @@ class _MiniTok:
 
 
 def _runner(model: _MiniModel, sdir: Path, max_sessions: int = 2) -> MFlashRunner:
-    r = MFlashRunner.__new__(MFlashRunner)
-    r.model_spec = "mini-test"
-    r.model_dir = Path("mini-test")
-    r.model_name = "mini-test"
-    r.kv_dtype = "bf16"
-    r.kv_cache_mb = 4
-    r.indexer_mode = "quest"
-    r.prefill_chunk = 8
-    r.speculative = False
-    r.wired_cap_mb = 0
-    r.encrypt_pages = False
-    r.max_sessions = max_sessions
-    r.use_cpp_ops = True
-    r.is_qwen4 = False
-    r.shard_index = None
-    r.engine = None
-    r.model = model
-    r.tokenizer = _MiniTok()
-    r.eos_ids = {31}
-    r.load_s = 0.01
-    r._lock = threading.Lock()
-    r._sessions = __import__("collections").OrderedDict()
-    sdir.mkdir(parents=True, exist_ok=True)
-    r._session_dir = sdir
-    r._work_dir = sdir
-    r._owns_tmp = False
-    return r
+    return MFlashRunner.from_loaded(
+        model,
+        _MiniTok(),
+        model_name="mini-test",
+        kv_dtype="bf16",
+        kv_cache_mb=4,
+        prefill_chunk=8,
+        session_dir=sdir,
+        max_sessions=max_sessions,
+        eos_ids={31},
+    )
 
 
 def _post(url: str, body: bytes, headers: dict[str, str] | None = None) -> tuple[int, dict]:
@@ -176,6 +160,55 @@ def test_batch_a_security_and_session_hardening() -> None:
             r.close()
 
 
+def test_batch_d_cli_manifest_and_startup_validation() -> None:
+    import io
+    from contextlib import redirect_stdout
+
+    import mflashkv
+    import mlx_nvme
+    from mflashkv import cli
+
+    # S6: unified version
+    assert mflashkv.__version__ == mlx_nvme.__version__
+
+    # AR1: manifest.json synced with v0.4 CLI flags & HTTP session endpoints
+    manifest = json.loads((Path(__file__).resolve().parent.parent / "manifest.json").read_text())
+    assert manifest["tool"] == "mlx-nvme"
+    cmds = {c["name"]: c for c in manifest["commands"]}
+    assert "--session-dir" in cmds["generate"]["cli"] and "--no-cpp-ops" in cmds["generate"]["cli"]
+    assert "--max-sessions" in cmds["serve"]["cli"] and "/v1/sessions/save" in cmds["serve"]["purpose"]
+
+    # S9, M6, AR2: startup validation & fail-closed INDETERMINATE (exit 14) JSON handler
+    with tempfile.TemporaryDirectory(prefix="mflashkv_batch_d_") as td:
+        fake_llama = Path(td) / "fake_llama"
+        fake_llama.mkdir()
+        (fake_llama / "config.json").write_text(json.dumps({"model_type": "llama"}))
+        sdir = Path(td) / "sessions"
+
+        # S9: --session-dir + --encrypt-kv rejected
+        try:
+            MFlashRunner(fake_llama, session_dir=sdir, encrypt_pages=True)
+            raise AssertionError("Expected ValueError for --session-dir + --encrypt-kv")
+        except ValueError as exc:
+            assert "--encrypt-kv" in str(exc)
+
+        # M6: --speculative on generic model rejected
+        try:
+            MFlashRunner(fake_llama, speculative=True)
+            raise AssertionError("Expected ValueError for --speculative on generic model")
+        except ValueError as exc:
+            assert "--speculative" in str(exc)
+
+        # AR2: CLI catches ValueError and emits fail-closed INDETERMINATE (exit 14) JSON
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = cli.main(["generate", "--model", str(fake_llama), "--prompt", "hi", "--speculative", "--json"])
+        assert rc == 14, f"Expected exit 14, got {rc}"
+        payload = json.loads(buf.getvalue())
+        assert payload["verdict"] == "INDETERMINATE" and "remedy" in payload
+
+
 if __name__ == "__main__":
     test_batch_a_security_and_session_hardening()
-    print("PASS: test_batch_a_security_and_session_hardening")
+    test_batch_d_cli_manifest_and_startup_validation()
+    print("PASS: test_autopilot_hardening (Batch A + Batch D)")

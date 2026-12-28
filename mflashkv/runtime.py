@@ -25,8 +25,6 @@ try:
 except ImportError:
     _CPP_OPS = None
 
-_EMPTY_TAIL = mx.zeros((0, 2, 256), dtype=mx.bfloat16)
-
 
 def load_mflashkv_model(
     model_dir: str | Path,
@@ -207,7 +205,7 @@ class MFlashKVSession:
         self.engine = engine
         self.enable_lookahead = enable_lookahead and (indexer_mode == "trained")
         self.indexer_mode = indexer_mode
-        self.lookahead = LookaheadController(engine, lead=3)
+        self.lookahead = LookaheadController(engine)
 
         if hasattr(mx, "set_wired_limit"):
             if wired_cap_mb is not None and wired_cap_mb > 0:

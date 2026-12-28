@@ -22,16 +22,12 @@ import numpy as np
 from mlx_lm.models.cache import create_attention_mask
 
 from mflashkv.io_engine import MFlashIOEngine
-from mflashkv.kv_cache import FP8_E4M3_MAX, TOKENS_PER_PAGE
+from mflashkv.kv_cache import FP8_E4M3_MAX, TOKENS_PER_PAGE, align_up_4k as _align_up_4k, grow_scale_buffer
 
 try:
     from mflashkv import _cpp_ops as _CPP_OPS
 except ImportError:
     _CPP_OPS = None
-
-
-def _align_up_4k(n: int) -> int:
-    return ((n + 4095) // 4096) * 4096
 
 
 class MLASSDKVCache:
@@ -83,16 +79,9 @@ class MLASSDKVCache:
         return create_attention_mask(*args, offset=self.offset, **kwargs)
 
     def _ensure_scale_cap(self, needed: int) -> None:
-        if needed <= self._scale_cap:
-            return
-        new_cap = max(needed, self._scale_cap * 2)
-        new_arr = np.ones((new_cap,), dtype=np.float32)
-        copy_n = min(self.n_complete_pages, self._scale_cap)
-        if copy_n > 0:
-            new_arr[:copy_n] = self._page_scales[:copy_n]
-        self._retired_scales.append(self._page_scales)
-        self._page_scales = new_arr
-        self._scale_cap = new_cap
+        self._page_scales, self._scale_cap = grow_scale_buffer(
+            self._page_scales, self._retired_scales, self.n_complete_pages, needed
+        )
 
     def _pack_pages_py(self, lat_flush: mx.array, n_pages: int) -> tuple[np.ndarray, np.ndarray | None]:
         pb = self.engine.page_bytes

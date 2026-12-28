@@ -23,13 +23,51 @@ mkdir -p "$ROOT/dist"
 "$PY" -m pip wheel --no-deps --no-build-isolation --wheel-dir "$ROOT/dist" "$ROOT" 2>/dev/null || \
   uv build --wheel --out-dir "$ROOT/dist" "$ROOT"
 
-# Tag wheel as platform-specific macosx_14_0_arm64 (contains native arm64 .dylib/.so)
+# Tag wheel as platform-specific macosx_14_0_arm64 and rewrite internal WHEEL + RECORD metadata
 PY_TAG="$("$PY" -c "import sys; print(f'cp{sys.version_info.major}{sys.version_info.minor}')")"
+PLAT_TAG="${PY_TAG}-${PY_TAG}-macosx_14_0_arm64"
 for whl in "$ROOT"/dist/mlx_nvme-*-py3-none-any.whl "$ROOT"/dist/mflashkv_mac-*-py3-none-any.whl; do
   if [ -f "$whl" ]; then
-    NEW_WHL="${whl%-py3-none-any.whl}-${PY_TAG}-${PY_TAG}-macosx_14_0_arm64.whl"
-    mv "$whl" "$NEW_WHL"
-    echo "[wheel] built $NEW_WHL"
+    NEW_WHL="${whl%-py3-none-any.whl}-${PLAT_TAG}.whl"
+    "$PY" - "$whl" "$NEW_WHL" "$PLAT_TAG" <<'PYEOF'
+import base64, csv, hashlib, io, sys, zipfile
+
+src_whl, dst_whl, plat_tag = sys.argv[1], sys.argv[2], sys.argv[3]
+entries = {}
+with zipfile.ZipFile(src_whl, "r") as zin:
+    for info in zin.infolist():
+        entries[info.filename] = (info, zin.read(info.filename))
+
+wheel_key = next(k for k in entries if k.endswith(".dist-info/WHEEL"))
+record_key = next(k for k in entries if k.endswith(".dist-info/RECORD"))
+
+wheel_lines = []
+for line in entries[wheel_key][1].decode("utf-8").splitlines():
+    if line.startswith("Root-Is-Purelib:"):
+        wheel_lines.append("Root-Is-Purelib: false")
+    elif line.startswith("Tag:"):
+        wheel_lines.append(f"Tag: {plat_tag}")
+    else:
+        wheel_lines.append(line)
+wheel_bytes = ("\n".join(wheel_lines) + "\n").encode("utf-8")
+entries[wheel_key] = (entries[wheel_key][0], wheel_bytes)
+
+buf = io.StringIO()
+writer = csv.writer(buf, lineterminator="\n")
+for fname, (_, data) in entries.items():
+    if fname == record_key:
+        writer.writerow([fname, "", ""])
+    else:
+        digest = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=").decode("ascii")
+        writer.writerow([fname, f"sha256={digest}", str(len(data))])
+entries[record_key] = (entries[record_key][0], buf.getvalue().encode("utf-8"))
+
+with zipfile.ZipFile(dst_whl, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+    for fname, (info, data) in entries.items():
+        zout.writestr(info, data)
+PYEOF
+    rm -f "$whl"
+    echo "[wheel] built $NEW_WHL (Root-Is-Purelib: false, Tag: $PLAT_TAG)"
   fi
 done
 

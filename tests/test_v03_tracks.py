@@ -56,26 +56,15 @@ def test_track1_openai_server(tmp: Path) -> dict:
     mx.eval(model.parameters())
 
     # Build a lightweight MFlashRunner without hitting HF Hub
-    runner = MFlashRunner.__new__(MFlashRunner)
-    runner.model_dir = tmp / "tiny-llama"
-    runner.model_name = "tiny-llama-test"
-    runner.kv_dtype = "fp8"
-    runner.indexer_mode = "quest"
-    runner.prefill_chunk = 64
-    runner.speculative = False
-    runner.wired_cap_mb = 0
-    runner.encrypt_pages = False
-    runner._owns_tmp = False
-    runner._work_dir = tmp / "srv_work"
-    runner._work_dir.mkdir(parents=True, exist_ok=True)
-    runner._lock = threading.Lock()
-    runner.is_qwen4 = False
-    runner.shard_index = None
-    runner.engine = None
-    runner.model = model
-    runner.tokenizer = _DummyTokenizer()
-    runner.eos_ids = {2}
-    runner.load_s = 0.01
+    runner = MFlashRunner.from_loaded(
+        model,
+        _DummyTokenizer(),
+        model_name="tiny-llama-test",
+        kv_dtype="fp8",
+        prefill_chunk=64,
+        work_dir=tmp / "srv_work",
+        eos_ids={2},
+    )
 
     srv = make_openai_server(runner, host="127.0.0.1", port=0)
     port = srv.server_address[1]

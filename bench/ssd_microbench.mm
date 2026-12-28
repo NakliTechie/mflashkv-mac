@@ -410,32 +410,42 @@ int main(int argc, char** argv) {
         std::string file_path = g_temp_dir + "/ssd_bench_400m.bin";
 
         BenchConfig cfg;
-        if (argc > 1) cfg.expert_bytes = static_cast<size_t>(std::stoul(argv[1])) * 1024;
-        if (argc > 2) cfg.kv_pages_per_batch = static_cast<size_t>(std::stoul(argv[2]));
+        bool custom_profile = (argc > 1);
+        size_t custom_expert_kb = 1024;
+        size_t custom_kv_pages = 64;
+        if (argc > 1) custom_expert_kb = static_cast<size_t>(std::stoul(argv[1]));
+        if (argc > 2) custom_kv_pages = static_cast<size_t>(std::stoul(argv[2]));
 
         std::printf("Temp dir: %s (fresh %.1f MiB F_NOCACHE file per run to prevent OS page-cache bleed)\n",
                     g_temp_dir.c_str(), cfg.file_size_bytes / (1024.0 * 1024.0));
 
-        // Sweep 3 representative mixed-load profiles:
-        // Profile 1: 64x 4 KiB KV + 2x 512 KiB experts (light miss)
-        // Profile 2: 64x 4 KiB KV + 2x 1024 KiB experts (typical cold MoE miss)
-        // Profile 3: 128x 4 KiB KV + 4x 1024 KiB experts (heavy miss burst)
+        // Sweep 3 representative mixed-load profiles (or 1 custom profile when CLI args are given)
         struct Profile {
-            const char* label;
+            std::string label;
             size_t kv_pages;
             size_t experts;
             size_t expert_kb;
         };
-        Profile profiles[] = {
-            {"Light  (64x4KiB KV + 2x512KiB expert)",  64, 2, 512},
-            {"Medium (64x4KiB KV + 2x1MiB expert)",   64, 2, 1024},
-            {"Heavy  (128x4KiB KV + 4x1MiB expert)", 128, 4, 1024},
-        };
+        std::vector<Profile> profiles;
+        if (custom_profile) {
+            profiles.push_back({
+                "Custom (" + std::to_string(custom_kv_pages) + "x4KiB KV + 2x" + std::to_string(custom_expert_kb) + "KiB expert)",
+                custom_kv_pages,
+                2,
+                custom_expert_kb,
+            });
+        } else {
+            profiles = {
+                {"Light  (64x4KiB KV + 2x512KiB expert)",  64, 2, 512},
+                {"Medium (64x4KiB KV + 2x1MiB expert)",   64, 2, 1024},
+                {"Heavy  (128x4KiB KV + 4x1MiB expert)", 128, 4, 1024},
+            };
+        }
 
         int run_id = 0;
         for (const auto& p : profiles) {
             std::printf("\n======================================================================\n");
-            std::printf("PROFILE: %s\n", p.label);
+            std::printf("PROFILE: %s\n", p.label.c_str());
             std::printf("======================================================================\n");
             BenchConfig run_cfg = cfg;
             run_cfg.kv_pages_per_batch = p.kv_pages;
@@ -449,6 +459,11 @@ int main(int argc, char** argv) {
             }
             auto r_pread = run_pread_bench(device, pread_file, run_cfg);
             ::unlink(pread_file.c_str());
+            if (r_pread.combined_batch.p50_us <= 0.0) {
+                std::fprintf(stderr, "pread benchmark failed for profile %s\n", p.label.c_str());
+                cleanup_temp_dir();
+                return 1;
+            }
             print_result(r_pread, p.kv_pages, p.experts, p.expert_kb);
 
             std::string mtlio_file = g_temp_dir + "/bench_mtlio_" + std::to_string(run_id) + ".bin";
@@ -458,6 +473,11 @@ int main(int argc, char** argv) {
             }
             auto r_mtlio = run_mtlio_bench(device, mtlio_file, run_cfg);
             ::unlink(mtlio_file.c_str());
+            if (r_mtlio.combined_batch.p50_us <= 0.0) {
+                std::fprintf(stderr, "MTLIO benchmark failed for profile %s\n", p.label.c_str());
+                cleanup_temp_dir();
+                return 1;
+            }
             print_result(r_mtlio, p.kv_pages, p.experts, p.expert_kb);
             ++run_id;
         }

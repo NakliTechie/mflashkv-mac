@@ -97,7 +97,6 @@ class QuestPageIndexer:
         sbox_pages: int = 16,
         refresh_interval: int = 16,
         layer_slot: int = 0,
-        initial_capacity_pages: int = 1024,
     ) -> None:
         self.n_kv_heads = n_kv_heads
         self.head_dim = head_dim

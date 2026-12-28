@@ -28,14 +28,6 @@ from mflashkv.ple_ssd import SSDNGramEmbedding
 from mflashkv.safetensors_index import SafetensorsShardIndex
 
 
-def _mlx_to_st_numpy(arr: mx.array) -> np.ndarray:
-    mx.eval(arr)
-    if arr.dtype == mx.bfloat16:
-        # safetensors numpy doesn't have native bf16; save as float16 in synthetic test
-        return np.array(arr.astype(mx.float16))
-    return np.array(arr)
-
-
 def test_ple_and_moe_ssd_parity(tmp_dir: Path) -> dict:
     mx.random.seed(42)
     group_size = 64

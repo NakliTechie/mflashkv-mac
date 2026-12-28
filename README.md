@@ -48,7 +48,7 @@ mlx-nvme serve --port 8080 --kv-dtype fp8 --encrypt-kv
 
 One C++20/Metal async I/O scheduler (`libmflashkv_io.dylib` via `pread(F_NOCACHE)` → `MTLBuffer`, or `io_uring` on Linux) plus native ARM64 NEON `libmlx` primitives (`mflashkv/_cpp_ops*.so`) and a 32-thread SIMD-group Metal Quest kernel:
 
-- **Cold KV pages (GQA & MLA, high priority):** 4 KiB-aligned APFS store (8 KiB BF16 or per-head scaled 4 KiB FP8 E4M3fn), parallel NEON unpack (`dispatch_apply_f`), training-free **Quest Level-2 Super-Box + staggered `ri=16`** (`GenericSSDKVCache` + `MLASSDKVCache`), **AES-256-CTR + crypto-shredding**, and atomic cold-restart session resume (`--session-dir`).
+- **Cold KV pages (GQA & MLA, high priority):** 4 KiB-aligned APFS store (8 KiB BF16 or per-head scaled 4 KiB FP8 E4M3fn), parallel NEON unpack (`dispatch_apply_f`), training-free **Quest Level-2 Super-Box + staggered `ri=16`** (`GenericSSDKVCache` for CLI/server GQA models; `MLASSDKVCache` as a library-level Python adapter for MLA models), **AES-256-CTR + crypto-shredding**, and atomic cold-restart session resume (`--session-dir`).
 - **PLE / Engram n-gram rows (high priority):** Token-entry 16-head parallel `pread` overlapped with `embed_tokens` + layer 0 (`0.0` max error, saves ~11.5 GB RAM on Qwen4).
 - **Cold MoE routed experts (normal priority):** Contiguous slabs with sorted `mx.gather_qmm`, C++ `ExpertTracker` multi-timescale EMA eviction + online `L→L+1` co-activation lookahead, and lossless `K=4` speculative verify (`--speculative`).
 

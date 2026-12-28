@@ -27,25 +27,28 @@ PAGE_BYTES = TOKENS_PER_PAGE * 2 * N_KV_HEADS * HEAD_DIM
 FP8_E4M3_MAX = 448.0
 
 
-def pack_kv_pages_fp8(k: mx.array, v: mx.array) -> np.ndarray:
-    """Pack [n_pages * 4, 2, 256] K and V tensors into contiguous [n_pages, 4096] uint8 FP8."""
-    n_tok = k.shape[0]
-    assert n_tok % TOKENS_PER_PAGE == 0
-    n_pages = n_tok // TOKENS_PER_PAGE
-    kv = mx.stack([k, v], axis=1)  # [n_tok, 2, 2, 256]
-    kv_fp8 = mx.to_fp8(kv).reshape(n_pages, PAGE_BYTES)
-    mx.eval(kv_fp8)
-    return np.array(kv_fp8, dtype=np.uint8, copy=False)
+def align_up_4k(n: int) -> int:
+    """Round byte count up to the nearest 4 KiB APFS block boundary."""
+    return ((n + 4095) // 4096) * 4096
 
 
-def unpack_kv_pages_fp8(raw_pages: np.ndarray, dtype: mx.Dtype = mx.bfloat16) -> tuple[mx.array, mx.array]:
-    """Unpack [n_pages, 4096] uint8 FP8 pages into K, V of shape [1, 2, n_pages * 4, 256]."""
-    n_pages = raw_pages.shape[0]
-    arr = mx.array(raw_pages.reshape(n_pages * TOKENS_PER_PAGE, 2, N_KV_HEADS, HEAD_DIM))
-    kv = mx.from_fp8(arr, dtype=dtype)  # [T, 2, 2, 256]
-    k = kv[:, 0].transpose(1, 0, 2)[None]  # [1, 2, T, 256]
-    v = kv[:, 1].transpose(1, 0, 2)[None]  # [1, 2, T, 256]
-    return k, v
+def grow_scale_buffer(
+    buf: np.ndarray,
+    retired: list[np.ndarray],
+    used: int,
+    needed: int,
+) -> tuple[np.ndarray, int]:
+    """Double a float32 scale buffer while retaining old allocations for lazy C++ ops."""
+    cap = buf.shape[0]
+    if needed <= cap:
+        return buf, cap
+    new_cap = max(needed, cap * 2)
+    new_arr = np.ones((new_cap,) + buf.shape[1:], dtype=np.float32)
+    copy_n = min(used, cap)
+    if copy_n > 0:
+        new_arr[:copy_n] = buf[:copy_n]
+    retired.append(buf)
+    return new_arr, new_cap
 
 
 def pack_kv_pages_fp8_scaled(k: mx.array, v: mx.array) -> tuple[np.ndarray, np.ndarray]:
@@ -303,9 +306,8 @@ class LookaheadMetrics:
 class LookaheadController:
     """Coordinates L-3 async KV prefetch using NativeQuery('residual') and L reselection."""
 
-    def __init__(self, engine: MFlashIOEngine, lead: int = 3) -> None:
+    def __init__(self, engine: MFlashIOEngine) -> None:
         self.engine = engine
-        self.lead = lead
         self._pending: dict[int, PendingPrefetch] = {}
         self.metrics = LookaheadMetrics()
 
@@ -318,7 +320,7 @@ class LookaheadController:
         idx_cache: Any,
         n_complete_pages: int,
     ) -> None:
-        """Called at layer (target_layer_idx - 3) during decode (S == 1) and prefill (S > 1).
+        """Called at layer (target_layer_idx - 3) during decode (S == 1).
 
         Uses NativeQuery('residual'): projects the target layer's hyper-connection
         input through target_layer.self_attn.indexer.index_qk_proj[:512] to predict
@@ -359,13 +361,7 @@ class LookaheadController:
         k = min(indexer.block_topk, n_blocks)
         top = mx.argpartition(-scores, k - 1, axis=-1)[..., :k]
         mx.eval(top)
-        if S == 1:
-            page_ids = np.array(top[0, 0], dtype=np.uint32)
-        else:
-            page_ids = np.unique(np.array(top[0], dtype=np.uint32))
-            max_prefetch = max(1, self.engine.cache_capacity_pages // 2)
-            if page_ids.size > max_prefetch:
-                page_ids = page_ids[:max_prefetch]
+        page_ids = np.array(top[0, 0], dtype=np.uint32)
 
         ticket, slots = self.engine.prefetch_kv_async(target_layer_slot, page_ids)
         self._pending[target_layer_idx] = PendingPrefetch(

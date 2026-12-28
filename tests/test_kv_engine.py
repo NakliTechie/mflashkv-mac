@@ -26,9 +26,7 @@ from mflashkv.kv_cache import (
     PAGE_BYTES,
     SSDPagedKVCache,
     TOKENS_PER_PAGE,
-    pack_kv_pages_fp8,
     pack_kv_pages_fp8_scaled,
-    unpack_kv_pages_fp8,
     unpack_kv_pages_fp8_scaled,
 )
 

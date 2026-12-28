@@ -24,7 +24,6 @@ import time
 from pathlib import Path
 
 import mlx.core as mx
-import numpy as np
 
 from mflashkv.io_engine import MFlashIOEngine
 from mflashkv.runtime import MFlashKVSession, load_mflashkv_model
