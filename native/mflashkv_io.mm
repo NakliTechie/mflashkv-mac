@@ -521,28 +521,105 @@ int mflashkv_put_pages(
     const uint8_t* src = static_cast<const uint8_t*>(src_pages);
     const size_t pb = eng->cfg.page_bytes;
 
-    std::vector<uint8_t> enc_buf;
-    if (eng->encrypt_pages) {
-        enc_buf.resize(pb);
+    // 1. Write all pages to NVMe: coalesce contiguous file-offset runs into one pwrite_all,
+    //    and dispatch non-contiguous multi-page batches in parallel via GCD (N0 bit-exact).
+    bool all_contig = (count > 1);
+    uint64_t base_off = (count > 0) ? eng->page_file_offset(layer_slot, page_ids[0]) : 0;
+    for (uint32_t i = 1; i < count && all_contig; ++i) {
+        if (eng->page_file_offset(layer_slot, page_ids[i]) != base_off + static_cast<uint64_t>(i) * pb) {
+            all_contig = false;
+        }
     }
 
-    // 1. Write all pages to NVMe (using pwrite_all for EINTR / partial-write safety)
-    for (uint32_t i = 0; i < count; ++i) {
-        uint32_t pid = page_ids[i];
-        uint64_t off = eng->page_file_offset(layer_slot, pid);
-        const uint8_t* page_src = src + static_cast<size_t>(i) * pb;
-        const uint8_t* disk_src = page_src;
+    if (all_contig) {
+        const size_t total_bytes = static_cast<size_t>(count) * pb;
         if (eng->encrypt_pages) {
-            if (!aes256_ctr_crypt(eng->session_key, layer_slot, pid, eng->generation, page_src, enc_buf.data(), pb)) {
-                return -3;
+            std::vector<uint8_t> enc_all(total_bytes);
+            std::atomic<int> enc_err{0};
+            struct EncCtx {
+                MFlashKVEngine* eng;
+                uint32_t layer_slot;
+                const uint32_t* page_ids;
+                const uint8_t* src;
+                uint8_t* dst;
+                size_t pb;
+                std::atomic<int>* err;
+            } ectx{eng, layer_slot, page_ids, src, enc_all.data(), pb, &enc_err};
+            dispatch_apply_f(count, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), &ectx,
+                [](void* vp, size_t i) {
+                    auto* c = static_cast<EncCtx*>(vp);
+                    if (!aes256_ctr_crypt(c->eng->session_key, c->layer_slot, c->page_ids[i],
+                                          c->eng->generation, c->src + i * c->pb, c->dst + i * c->pb, c->pb)) {
+                        c->err->store(-3, std::memory_order_relaxed);
+                    }
+                });
+            if (enc_err.load(std::memory_order_relaxed) != 0) return -3;
+            if (!pwrite_all(eng->kv_fd, enc_all.data(), total_bytes, static_cast<off_t>(base_off))) {
+                return -2;
             }
-            disk_src = enc_buf.data();
+        } else {
+            if (!pwrite_all(eng->kv_fd, src, total_bytes, static_cast<off_t>(base_off))) {
+                return -2;
+            }
         }
-        if (!pwrite_all(eng->kv_fd, disk_src, pb, static_cast<off_t>(off))) {
-            return -2;
+        eng->kv_writes.fetch_add(count, std::memory_order_relaxed);
+        eng->kv_bytes_written.fetch_add(total_bytes, std::memory_order_relaxed);
+    } else if (count >= 8) {
+        std::atomic<int> io_err{0};
+        struct PutCtx {
+            MFlashKVEngine* eng;
+            uint32_t layer_slot;
+            const uint32_t* page_ids;
+            const uint8_t* src;
+            size_t pb;
+            std::atomic<int>* err;
+        } pctx{eng, layer_slot, page_ids, src, pb, &io_err};
+        dispatch_apply_f(count, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), &pctx,
+            [](void* vp, size_t i) {
+                auto* c = static_cast<PutCtx*>(vp);
+                if (c->err->load(std::memory_order_relaxed) != 0) return;
+                uint32_t pid = c->page_ids[i];
+                uint64_t off = c->eng->page_file_offset(c->layer_slot, pid);
+                const uint8_t* page_src = c->src + i * c->pb;
+                std::vector<uint8_t> enc_buf;
+                const uint8_t* disk_src = page_src;
+                if (c->eng->encrypt_pages) {
+                    enc_buf.resize(c->pb);
+                    if (!aes256_ctr_crypt(c->eng->session_key, c->layer_slot, pid,
+                                          c->eng->generation, page_src, enc_buf.data(), c->pb)) {
+                        c->err->store(-3, std::memory_order_relaxed);
+                        return;
+                    }
+                    disk_src = enc_buf.data();
+                }
+                if (!pwrite_all(c->eng->kv_fd, disk_src, c->pb, static_cast<off_t>(off))) {
+                    c->err->store(-2, std::memory_order_relaxed);
+                }
+            });
+        int err = io_err.load(std::memory_order_relaxed);
+        if (err != 0) return err;
+        eng->kv_writes.fetch_add(count, std::memory_order_relaxed);
+        eng->kv_bytes_written.fetch_add(static_cast<size_t>(count) * pb, std::memory_order_relaxed);
+    } else {
+        std::vector<uint8_t> enc_buf;
+        if (eng->encrypt_pages) enc_buf.resize(pb);
+        for (uint32_t i = 0; i < count; ++i) {
+            uint32_t pid = page_ids[i];
+            uint64_t off = eng->page_file_offset(layer_slot, pid);
+            const uint8_t* page_src = src + static_cast<size_t>(i) * pb;
+            const uint8_t* disk_src = page_src;
+            if (eng->encrypt_pages) {
+                if (!aes256_ctr_crypt(eng->session_key, layer_slot, pid, eng->generation, page_src, enc_buf.data(), pb)) {
+                    return -3;
+                }
+                disk_src = enc_buf.data();
+            }
+            if (!pwrite_all(eng->kv_fd, disk_src, pb, static_cast<off_t>(off))) {
+                return -2;
+            }
+            eng->kv_writes.fetch_add(1, std::memory_order_relaxed);
+            eng->kv_bytes_written.fetch_add(pb, std::memory_order_relaxed);
         }
-        eng->kv_writes.fetch_add(1, std::memory_order_relaxed);
-        eng->kv_bytes_written.fetch_add(pb, std::memory_order_relaxed);
     }
 
     // 2. Update LRU cache under a single lock acquisition; never overwrite a pinned slot in place
