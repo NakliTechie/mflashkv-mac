@@ -2,13 +2,14 @@
 
 All notable changes to `mlx-nvme` are documented in this file.
 
-## [0.4.1] — 2026-12-28
+## [0.4.1] — 2026-12-29
 
 ### Added
-- `MFlashRunner.from_loaded(...)` factory for in-memory model/tokenizer embedding and testing.
-- Shared POSIX session index persistence header (`native/mflashkv_index_io.hpp`) used by both macOS and Linux backends.
-- Fail-closed top-level `INDETERMINATE` (exit code 14) JSON error handler in `mlx-nvme` CLI, plus `--json` startup error output on `serve`.
-- Security and hardening regression suite (`tests/test_autopilot_hardening.py`).
+- **Multi-agent APFS CoW shared-prefix session forking:** `MFlashRunner.fork_session(...)`, `POST /v1/sessions/fork`, `fork_from`/`agent_level` on `/v1/chat/completions`, and per-level `prefix_telemetry()` on `GET /v1/sessions` (17.5×–18.8× faster TTFT and 99.95%–99.96% prefix hit rate at 30.5K context on M4 Max Studio).
+- **Zero-dependency Linux FIPS-197 AES-256-CTR encryption:** `native/mflashkv_aes256_ctr.hpp` wired into `native/mflashkv_io_linux.cpp` with instant volatile crypto-shredding (live-verified on ARM64 Linux / DGX Spark).
+- **macOS thermal pacing & explicit RAM budget:** `NSProcessInfoThermalState` queue-depth backoff (`mflashkv_thermal_state()`), dedicated `O_RDONLY + F_NOCACHE` read descriptor (-21% to -32% APFS P99 latency), and `--ram-budget-gb` CLI flag.
+- **Coalesced APFS `pwrite` & parallel multi-page writes (PR #1):** Coalesces contiguous `page_ids` runs into one `pwrite_all` syscall and parallelizes non-contiguous multi-page writes via GCD (`dispatch_apply_f`) — 18.5× faster plain `put_pages`, 12.4× faster AES-256-CTR `put_pages`, and 1.64× faster E2E Llama prefill (`N0` bit-exact).
+- `MFlashRunner.from_loaded(...)` factory, shared POSIX `native/mflashkv_index_io.hpp`, fail-closed `INDETERMINATE` (exit code 14) CLI JSON handler, and `tests/test_autopilot_hardening.py`.
 
 ### Changed
 - Confined HTTP `POST /v1/sessions/save` strictly to `--session-dir` and rejected client-supplied `index_path` with HTTP 400.
