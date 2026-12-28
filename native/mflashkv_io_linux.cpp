@@ -8,6 +8,7 @@
 //   (add -DMFLASHKV_USE_IO_URING -luring when liburing-dev is installed)
 
 #include "mflashkv_io.h"
+#include "mflashkv_aes256_ctr.hpp"
 #include "mflashkv_index_io.hpp"
 
 #include <atomic>
@@ -97,8 +98,23 @@ struct IOJob {
     std::shared_ptr<TicketState> ticket;
     bool is_kv = true;
     bool is_ple = false;
+    uint32_t layer_slot = 0;
+    uint32_t page_id = 0;
     int32_t cache_slot = -1;
 };
+
+static bool fill_random_bytes(uint8_t* buf, size_t n) {
+    int fd = ::open("/dev/urandom", O_RDONLY);
+    if (fd < 0) return false;
+    size_t got = 0;
+    while (got < n) {
+        ssize_t r = ::read(fd, buf + got, n - got);
+        if (r <= 0) { ::close(fd); return false; }
+        got += static_cast<size_t>(r);
+    }
+    ::close(fd);
+    return true;
+}
 
 } // namespace
 
@@ -106,6 +122,8 @@ struct MFlashKVEngine {
     MFlashKVConfig cfg{};
     int kv_fd = -1;
     uint64_t generation = 1;
+    bool encrypt_pages = false;
+    mflashkv_aes::AES256Key aes_key{};
     uint8_t* pool_ptr = nullptr;
     size_t pool_bytes = 0;
 
@@ -257,6 +275,10 @@ struct MFlashKVEngine {
                     if (res != static_cast<int>(job.size)) {
                         job.ticket->error.store(-1, std::memory_order_relaxed);
                     } else {
+                        if (job.is_kv && encrypt_pages) {
+                            auto* p = static_cast<uint8_t*>(job.dst);
+                            mflashkv_aes::ctr_crypt(aes_key, job.layer_slot, job.page_id, generation, p, p, static_cast<size_t>(job.size));
+                        }
                         if (job.is_kv) kv_bytes_read.fetch_add(job.size, std::memory_order_relaxed);
                         else if (job.is_ple) ple_bytes_read.fetch_add(job.size, std::memory_order_relaxed);
                         else expert_bytes_read.fetch_add(job.size, std::memory_order_relaxed);
@@ -280,6 +302,10 @@ struct MFlashKVEngine {
                     ::posix_fadvise(job.fd, static_cast<off_t>(job.offset),
                                     static_cast<off_t>(job.size), POSIX_FADV_DONTNEED);
 #endif
+                    if (job.is_kv && encrypt_pages) {
+                        auto* p = static_cast<uint8_t*>(job.dst);
+                        mflashkv_aes::ctr_crypt(aes_key, job.layer_slot, job.page_id, generation, p, p, static_cast<size_t>(job.size));
+                    }
                     if (job.is_kv) kv_bytes_read.fetch_add(job.size, std::memory_order_relaxed);
                     else if (job.is_ple) ple_bytes_read.fetch_add(job.size, std::memory_order_relaxed);
                     else expert_bytes_read.fetch_add(job.size, std::memory_order_relaxed);
@@ -318,13 +344,20 @@ MFlashKVEngine* mflashkv_create(const MFlashKVConfig* cfg) {
         cfg->page_bytes == 0 || cfg->cache_capacity_pages == 0) {
         return nullptr;
     }
-    // Fail closed: Linux backend does not yet implement AES-256-CTR page encryption (H3)
-    if (cfg->encrypt_pages != 0) {
-        return nullptr;
-    }
     auto* eng = new MFlashKVEngine();
     eng->cfg = *cfg;
     if (eng->cfg.io_threads == 0) eng->cfg.io_threads = 8;
+    eng->encrypt_pages = (cfg->encrypt_pages != 0);
+    if (eng->encrypt_pages) {
+        uint8_t raw_key[32]{};
+        if (!fill_random_bytes(raw_key, sizeof(raw_key))) {
+            delete eng;
+            return nullptr;
+        }
+        eng->aes_key.init(raw_key);
+        volatile uint8_t* kp = raw_key;
+        for (size_t i = 0; i < sizeof(raw_key); ++i) kp[i] = 0;
+    }
 
     int open_flags = cfg->open_existing ? O_RDWR : (O_RDWR | O_CREAT | O_TRUNC);
     eng->kv_fd = ::open(cfg->kv_store_path, open_flags, 0644);
@@ -389,6 +422,7 @@ void mflashkv_destroy(MFlashKVEngine* eng) {
         if (w.joinable()) w.join();
     }
     if (eng->kv_fd >= 0) ::close(eng->kv_fd);
+    eng->aes_key.shred();
     if (eng->pool_ptr) std::free(eng->pool_ptr);
     delete eng;
 }
@@ -403,11 +437,19 @@ int mflashkv_put_pages(
     const uint8_t* src = static_cast<const uint8_t*>(src_pages);
     const size_t pb = eng->cfg.page_bytes;
 
+    std::vector<uint8_t> enc_buf;
+    if (eng->encrypt_pages) enc_buf.resize(pb);
+
     for (uint32_t i = 0; i < count; ++i) {
         uint32_t pid = page_ids[i];
         uint64_t off = eng->page_file_offset(layer_slot, pid);
         const uint8_t* page_src = src + static_cast<size_t>(i) * pb;
-        if (::pwrite(eng->kv_fd, page_src, pb, static_cast<off_t>(off)) != static_cast<ssize_t>(pb)) {
+        const uint8_t* disk_src = page_src;
+        if (eng->encrypt_pages) {
+            mflashkv_aes::ctr_crypt(eng->aes_key, layer_slot, pid, eng->generation, page_src, enc_buf.data(), pb);
+            disk_src = enc_buf.data();
+        }
+        if (::pwrite(eng->kv_fd, disk_src, pb, static_cast<off_t>(off)) != static_cast<ssize_t>(pb)) {
             return -2;
         }
 #ifdef POSIX_FADV_DONTNEED
@@ -530,6 +572,8 @@ uint64_t mflashkv_prefetch_kv_async(
                 job.dst = eng->pool_ptr + static_cast<size_t>(s) * eng->cfg.page_bytes;
                 job.ticket = tstate;
                 job.is_kv = true;
+                job.layer_slot = layer_slot;
+                job.page_id = page_ids[i];
                 job.cache_slot = s;
                 misses.push_back(job);
             }
