@@ -155,6 +155,8 @@ def cmd_generate(args: argparse.Namespace) -> int:
             wired_cap_mb=args.wired_cap_mb,
             speculative=args.speculative,
             encrypt_pages=args.encrypt_kv,
+            session_dir=args.session_dir,
+            use_cpp_ops=not args.no_cpp_ops,
         )
     except FileNotFoundError as exc:
         return _emit(
@@ -171,7 +173,10 @@ def cmd_generate(args: argparse.Namespace) -> int:
     try:
         if args.json:
             text, stats = runner.generate(
-                args.prompt, max_tokens=args.max_tokens, temperature=args.temperature
+                args.prompt,
+                max_tokens=args.max_tokens,
+                temperature=args.temperature,
+                session_id=args.session_id,
             )
             return _emit(
                 {"verdict": "OK", "model": runner.model_name, "text": text, "stats": stats},
@@ -179,7 +184,10 @@ def cmd_generate(args: argparse.Namespace) -> int:
             )
         final_stats: dict = {}
         for delta, stats in runner.stream_generate(
-            args.prompt, max_tokens=args.max_tokens, temperature=args.temperature
+            args.prompt,
+            max_tokens=args.max_tokens,
+            temperature=args.temperature,
+            session_id=args.session_id,
         ):
             if delta:
                 print(delta, end="", flush=True)
@@ -212,6 +220,9 @@ def cmd_serve(args: argparse.Namespace) -> int:
             wired_cap_mb=args.wired_cap_mb,
             speculative=args.speculative,
             encrypt_pages=args.encrypt_kv,
+            session_dir=args.session_dir,
+            max_sessions=args.max_sessions,
+            use_cpp_ops=not args.no_cpp_ops,
         )
     except FileNotFoundError as exc:
         return _emit(
@@ -242,7 +253,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="mflashkv")
+    parser = argparse.ArgumentParser(prog="mlx-nvme")
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_status = sub.add_parser("status", help="Check native libraries, hardware budget, and model readiness")
@@ -291,6 +302,9 @@ def main(argv: list[str] | None = None) -> int:
     p_gen.add_argument("--wired-cap-mb", type=int, default=0, help="Metal wired RAM cap in MiB (0 = uncapped)")
     p_gen.add_argument("--speculative", action="store_true", help="Enable lossless K=4 prompt-lookup speculative verify (greedy)")
     p_gen.add_argument("--encrypt-kv", action="store_true", help="AES-256-CTR encrypt KV pages on NVMe and crypto-shred key on exit")
+    p_gen.add_argument("--session-dir", default=None, help="Directory for persistent NVMe KV sessions across restarts")
+    p_gen.add_argument("--session-id", default="default", help="Session ID for persistent KV prefix reuse")
+    p_gen.add_argument("--no-cpp-ops", action="store_true", help="Disable C++20 MLX ops in GenericSSDKVCache (v0.3 Python fallback)")
     p_gen.add_argument("--json", action="store_true", help="Output JSON response with stats")
     p_gen.set_defaults(func=cmd_generate)
 
@@ -306,6 +320,9 @@ def main(argv: list[str] | None = None) -> int:
     p_srv.add_argument("--wired-cap-mb", type=int, default=0, help="Metal wired RAM cap in MiB (0 = uncapped)")
     p_srv.add_argument("--speculative", action="store_true", help="Enable lossless K=4 prompt-lookup speculative verify")
     p_srv.add_argument("--encrypt-kv", action="store_true", help="AES-256-CTR encrypt KV pages on NVMe and crypto-shred key on exit")
+    p_srv.add_argument("--session-dir", default=None, help="Directory for persistent NVMe KV sessions across restarts")
+    p_srv.add_argument("--max-sessions", type=int, default=4, help="Max concurrent in-RAM NVMe KV sessions before LRU disk swap")
+    p_srv.add_argument("--no-cpp-ops", action="store_true", help="Disable C++20 MLX ops in GenericSSDKVCache (v0.3 Python fallback)")
     p_srv.set_defaults(func=cmd_serve)
 
     args = parser.parse_args(argv)

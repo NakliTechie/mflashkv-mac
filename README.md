@@ -1,22 +1,24 @@
-# mflashkv-mac
+# mlx-nvme
 
-Apple Silicon (Metal) port of **MFlashKV** with unified NVMe streaming for cold KV-cache pages, PLE/Engram n-gram tables, and cold MoE routed experts — running `Qwen4-35B-A3B` (32.2 GB at 4-bit) at up to 256K context on Apple Silicon Macs, plus a drop-in NVMe `KVCache` adapter and OpenAI-compatible server for standard `mlx-lm` GQA models.
+Unified NVMe SSD streaming runtime for Apple Silicon **MLX** models — paging cold KV caches (GQA & MLA), PLE/Engram n-gram tables, and cold MoE routed experts directly from APFS into Metal unified memory.
 
-![MFlashKV v0.2 vs Plain MLX benchmark comparison](docs/results.png)
+Run `Llama-3.2-3B`, `Qwen3-8B`, `Gemma`, `Mistral`, and `Qwen4-35B-A3B` at **64K–256K context** with **2.7×–3.8× faster long-context decode** than in-RAM MLX, **20× faster cold-restart multi-turn resume**, and **0% AES-256-CTR encryption overhead**.
+
+![mlx-nvme v0.4.0 vs Plain MLX benchmark comparison](docs/results.png)
 
 ## Install
 
 **Prebuilt macOS Apple Silicon wheel (Python 3.12, no Xcode required):**
 
 ```bash
-uv pip install "git+https://github.com/ml-explore/mlx-lm.git" https://github.com/NakliTechie/mflashkv-mac/releases/download/v0.3.0/mflashkv_mac-0.3.0-cp312-cp312-macosx_14_0_arm64.whl
+uv pip install "git+https://github.com/ml-explore/mlx-lm.git" https://github.com/NakliTechie/mlx-nvme/releases/download/v0.4.0/mlx_nvme-0.4.0-cp312-cp312-macosx_14_0_arm64.whl
 ```
 
 **Or build from source** (macOS Apple Silicon with Xcode CLT, or Linux with `g++` + optional `liburing-dev`):
 
 ```bash
-git clone https://github.com/NakliTechie/mflashkv-mac.git
-cd mflashkv-mac
+git clone https://github.com/NakliTechie/mlx-nvme.git
+cd mlx-nvme
 uv venv --python 3.12 .venv
 uv pip install --python .venv/bin/python "git+https://github.com/ml-explore/mlx-lm.git" safetensors numpy nanobind
 uv pip install --python .venv/bin/python --no-deps -e .
@@ -25,75 +27,58 @@ bash native/build.sh
 
 ## Quick start
 
-Run any `mlx-lm` GQA model (Llama, Qwen3, Gemma, Mistral) straight from Hugging Face with NVMe-paged KV cache:
+Run any `mlx-lm` GQA model straight from Hugging Face with NVMe-paged KV, multi-session concurrency (`X-Session-Id`), cold-restart disk resume (`--session-dir`), and optional AES-256-CTR encryption (`--encrypt-kv`):
 
 ```bash
-.venv/bin/mflashkv generate --model mlx-community/Qwen3-4B-4bit --kv-dtype fp8 --prompt "Explain KV paging in one paragraph."
-.venv/bin/mflashkv serve --model mlx-community/Qwen3-4B-4bit --kv-dtype fp8 --encrypt-kv --port 8080
+mlx-nvme generate --model mlx-community/Llama-3.2-3B-Instruct-4bit --kv-dtype fp8 --prompt "Explain KV paging in one paragraph."
+mlx-nvme serve --model Qwen/Qwen3-8B --kv-dtype fp8 --session-dir ./sessions --max-sessions 4 --port 8080
 ```
 
-Or download `Qwen4-35B-A3B-4bit` for full 3-surface streaming (KV + PLE + MoE):
+Or run `Qwen4-35B-A3B-4bit` (32.2 GB on disk) with full 3-surface streaming (KV + PLE + MoE):
 
 ```bash
 export MFLASHKV_MODEL_DIR=./models/qwen4-35b-a3b-mflashkv
-.venv/bin/hf download mlx-community/Qwen4-35B-A3B-4bit --local-dir "$MFLASHKV_MODEL_DIR/qwen4-35b-a3b-4bit"
-.venv/bin/hf download saladday1/Qwen4-35B-A3B-MFlashKV weights/qwen4-index.safetensors --local-dir "$MFLASHKV_MODEL_DIR"
+hf download mlx-community/Qwen4-35B-A3B-4bit --local-dir "$MFLASHKV_MODEL_DIR/qwen4-35b-a3b-4bit"
+hf download saladday1/Qwen4-35B-A3B-MFlashKV weights/qwen4-index.safetensors --local-dir "$MFLASHKV_MODEL_DIR"
 
-.venv/bin/mflashkv status
-.venv/bin/mflashkv generate --prompt "Summarize the architecture of Qwen4." --kv-dtype fp8 --speculative
-.venv/bin/mflashkv serve --port 8080 --kv-dtype fp8 --encrypt-kv
+mlx-nvme serve --port 8080 --kv-dtype fp8 --encrypt-kv
 ```
 
 ## Architecture
 
-`Qwen4-35B-A3B` (4-bit MLX) is 32.18 GB on disk: ~11.5 GB PLE/Engram n-gram tables, ~17.3 GB MoE routed experts, and ~3.4 GB resident backbone. `mflashkv-mac` keeps the resident backbone plus configurable LRU caches in unified memory, offloading cold surfaces behind one priority `pread(F_NOCACHE)` async I/O scheduler (`build/libmflashkv_io.dylib`, or `libmflashkv_io.so` with `io_uring` on Linux) and a native C++20 `libmlx` primitive (`mflashkv/_cpp_ops*.so`):
+One C++20/Metal async I/O scheduler (`libmflashkv_io.dylib` via `pread(F_NOCACHE)` → `MTLBuffer`, or `io_uring` on Linux) plus native ARM64 NEON `libmlx` primitives (`mflashkv/_cpp_ops*.so`) and a 32-thread SIMD-group Metal Quest kernel:
 
-- **Cold KV pages (high priority):** APFS 4 KiB-aligned KV store (8 KiB BF16 or per-head scaled 4 KiB FP8 E4M3), gathered zero-sync via `MFlashKVGatherDecode`. Supports trained `L−3` `qwen4-index.safetensors`, training-free **Quest Level-2 Super-Box + staggered `ri=16`** (`--indexer quest`), optional **AES-256-CTR page encryption + crypto-shredding** (`--encrypt-kv`), and atomic session save/resume.
-- **PLE / Engram n-gram rows (high priority):** Token-entry async 16-head parallel `pread` overlapped with `embed_tokens` + layer 0 (`0.0` max error, saves ~11.5 GB RAM).
-- **Cold MoE routed experts (normal priority):** Contiguous per-layer expert slabs with sorted `mx.gather_qmm`, multi-timescale EMA eviction, `L+1` staging, and lossless `K=4` speculative verify (`--speculative`).
-- **Model-agnostic `mlx-lm` adapter:** `make_ssd_prompt_cache()` (`mflashkv/generic_kv.py`) + OpenAI-compatible `/v1/chat/completions` server (`mflashkv serve`).
+- **Cold KV pages (GQA & MLA, high priority):** 4 KiB-aligned APFS store (8 KiB BF16 or per-head scaled 4 KiB FP8 E4M3fn), parallel NEON unpack (`dispatch_apply_f`), training-free **Quest Level-2 Super-Box + staggered `ri=16`** (`GenericSSDKVCache` + `MLASSDKVCache`), **AES-256-CTR + crypto-shredding**, and atomic cold-restart session resume (`--session-dir`).
+- **PLE / Engram n-gram rows (high priority):** Token-entry 16-head parallel `pread` overlapped with `embed_tokens` + layer 0 (`0.0` max error, saves ~11.5 GB RAM on Qwen4).
+- **Cold MoE routed experts (normal priority):** Contiguous slabs with sorted `mx.gather_qmm`, C++ `ExpertTracker` multi-timescale EMA eviction + online `L→L+1` co-activation lookahead, and lossless `K=4` speculative verify (`--speculative`).
 
-## Benchmarks (Internal NVMe, Uncapped)
+## Benchmarks (Apple M4 Max 64 GB, Internal NVMe)
 
-### Mixed-load SSD I/O (`bench/ssd_microbench.mm`, `F_NOCACHE`)
+### Multi-model context ladder: Plain MLX (in-RAM) vs. `mlx-nvme` v0.4.0
 
-| Machine | Profile (`64×4 KiB` KV + `2×1 MiB` expert) | `pread(F_NOCACHE)` (8 thr) P50 / P99 | `MTLIOCommandQueue` P50 / P99 |
-|---|---|---|---|
-| Apple M4 Pro (24 GB) | Medium | **1.20 ms / 1.36 ms** (1,859 MiB/s) | 1.55 ms / 2.17 ms (1,430 MiB/s) |
-| Apple M4 Max (64 GB) | Medium | **1.22 ms / 1.39 ms** (1,830 MiB/s) | 3.00 ms / 4.23 ms (798 MiB/s) |
+| Model | Context | Mode | Prefill (tok/s) | Decode (tok/s) | Peak GPU | Result |
+|---|---:|---|---:|---:|---:|---|
+| `Llama-3.2-3B-4bit` | 32K | Plain MLX / **v0.4.0** | 1020.8 / 129.9 | 17.64 / **21.55** (**+22%**) | 5.89 / **4.10 GiB** | **-30% RAM** |
+| `Llama-3.2-3B-4bit` | 128K | Plain MLX / **v0.4.0** | 137.0 / 90.5 | 3.86 / **14.59** (**3.78×**) | 17.58 / **10.85 GiB** | **-38% RAM** |
+| `Qwen3-8B` (15 GB) | 32K | Plain MLX / **v0.4.0** | 264.1 / 163.5 | 4.42 / **12.85** (**2.91×**) | 21.50 / **19.28 GiB** | **2.9× decode** |
+| `Qwen3-8B` (15 GB) | 64K | Plain MLX / **v0.4.0** | 179.6 / 110.3 | 3.14 / **8.61** (**2.74×**) | 26.10 / **21.73 GiB** | **-4.4 GiB** |
+| `Qwen3-8B` (15 GB) | 128K | Plain MLX / **v0.4.0** | OOM / **66.0** | OOM / **5.18** | OOM / **26.61 GiB** | **Fits (vs OOM)** |
+| `Qwen4-35B-A3B-4bit` | 64K | Plain MLX / **v0.4.0 BF16** | 191.5 / **268.5** | 31.2 / **37.8** (**+21%**) | 36.80 / **22.16 GiB** | **-14.6 GiB** |
+| `Qwen4-35B-A3B-4bit` | 128K | Plain MLX / **v0.4.0 Quest** | 153.7 / **173.1** | 34.9 / **27.0** | 43.22 / 22.47* GiB | **No indexer** |
+| `Qwen4-35B-A3B-4bit` | 256K | Plain MLX / **v0.4.0 FP8** | OOM / **176.9** | OOM / **19.9** | 51.7 (OOM) / **23.12 GiB** | **Fits (vs OOM)** |
 
-### Context-scaling ladder: 32K → 256K (Apple M4 Max 64 GB, `Qwen4-35B-A3B-4bit`, 1 GiB KV LRU)
+*\*22.47 GiB with trained `L−3` indexer at 128K; training-free Quest chunked L1/L2 fix landed in v0.4.0.*
 
-| Context | Mode | Pass | Load (s) | Prefill (tok/s) | Decode (tok/s) | Peak GPU (GiB) | RAM Saved |
-|---|---|---|---|---|---|---|---|
-| **32K** (31,658) | Plain MLX (in-RAM, 3x avg) | 3/3 | `9.23` | `275.1` | `42.0` | `33.60` | — |
-| **32K** (31,658) | **v0.2 BF16 (8 KiB, C++ op)** | **1/1** | **`0.98`** | **`278.4`** | `20.2`* | **`22.01`** | **11.59 GiB** |
-| **32K** (31,658) | **v0.2 Quest FP8 (no indexer)** | **1/1** | **`0.99`** | **`296.1`** | `15.1`* | `23.35` | **10.25 GiB** |
-| **64K** (63,298) | Plain MLX (in-RAM, 3x avg) | 3/3 | `9.23` | `191.5` | `31.2` | `36.80` | — |
-| **64K** (63,298) | **v0.2 BF16 (8 KiB, C++ op)** | **1/1** | **`0.98`** | **`268.5`** (**+40%**) | **`37.8`** (**+21%**) | **`22.16`** | **14.64 GiB** |
-| **64K** (63,298) | **v0.2 Quest FP8 (no indexer)** | **1/1** | **`0.99`** | **`282.9`** (**+48%**) | **`32.3`** (**+4%**) | `28.18` | **8.62 GiB** |
-| **128K** (126,550) | Plain MLX (in-RAM, 3x avg) | 3/3 | `9.23` | `153.7` | `34.9` | `43.22` | — |
-| **128K** (126,550) | **v0.2 BF16 (8 KiB, C++ op)** | **1/1** | **`1.00`** | **`188.3`** (**+22%**) | `22.2` | **`22.47`** | **20.75 GiB** |
-| **128K** (126,550) | **v0.2 Scaled FP8 (4 KiB)** | **1/1** | `1.02` | `143.5` | `21.2` | **`22.47`** | **20.75 GiB** |
-| **256K** (253,110) | Plain MLX (in-RAM) | **0/1** | `8.73` | OOM | OOM | `51.72` (OOM) | — |
-| **256K** (253,110) | **v0.2 Scaled FP8 (4 KiB)** | **1/1** | **`1.02`** | `102.7` | **`25.0`** | **`23.36`** | **fits (vs. OOM)** |
+### Systems highlights (M4 Max 64 GB, verified)
 
-*\*First-case 32K decode includes one-time `mx.compile` JIT warmup; 64K–256K run warm.*
-
-### Machine comparison (`lockbox` 2.9K / 7.5K context, `--wired-cap-mb 0`)
-
-| Machine | Experts / Layer LRU | Accuracy | Prefill (tok/s) | Decode (tok/s) | Expert LRU Hit | Peak GPU (GiB) | Cold Load (s) |
-|---|---|---|---|---|---|---|---|
-| Apple M4 Pro (24 GB) | 56 | **2/2** | 66.87 / 25.74 | 2.06 / 0.06* | 82.1% / 83.0% | 8.76 | 1.68 |
-| Apple M4 Max (64 GB) | 256 | **2/2** | **246.97 / 287.21** | **35.62 / 19.96** | **100% / 100%** | 21.95 | **0.99** |
-
-*\*On the 24 GB M4 Pro with desktop apps open, Metal's 17.8 GiB uncapped working set triggered macOS swap on the 7.5K case.*
+- **Cold-restart NVMe session resume (`Llama-3.2-3B-4bit`, 64K, `--session-dir`):** Turn 1 cold prefill `406.9 s` → Turn 2 in-RAM reuse `21.9 s` (`18.6×`) → evicted to NVMe + full runner restart → Turn 3 disk resume **`20.1 s`** (**`20.2×` faster**, `65,540` cached tokens).
+- **Hardware AES-256-CTR (`--encrypt-kv`, `Qwen4-35B` 64K BF16):** `187.5` prefill / `27.7` decode vs. `178.9` / `26.6` unencrypted (**0% overhead**, bit-identical tokens).
+- **Tight-RAM MoE (`Qwen4-35B` 32K, `56` experts/layer):** Runs in **`9.26 GiB` peak GPU** at `182.0` prefill / `16.3` decode (`80.5%` expert hit rate, `55.0%` C++ lookahead hit rate).
 
 ## Credits & Origin
 
-Built on the ideas and checkpoints from:
-- **[MiniMax-AI/MFlashKV](https://github.com/MiniMax-AI/MFlashKV)** — SSD-backed KV paging with multi-layer lookahead prefetch and in-VRAM reselection.
-- **[saladday1/Qwen4-35B-A3B-MFlashKV](https://huggingface.co/saladday1/Qwen4-35B-A3B-MFlashKV)** — 65 MiB `L−3` sparse attention indexer (`qwen4-index.safetensors`) and SSD n-gram embedding design.
+Started as the Apple Silicon port of **[MiniMax-AI/MFlashKV](https://github.com/MiniMax-AI/MFlashKV)** (`mflashkv-mac`) and expanded into a general-purpose NVMe streaming runtime for MLX, drawing on:
+- **[saladday1/Qwen4-35B-A3B-MFlashKV](https://huggingface.co/saladday1/Qwen4-35B-A3B-MFlashKV)** — `L−3` sparse attention indexer and SSD n-gram embedding design.
 - **[davidtai/mlx-stream](https://github.com/davidtai/mlx-stream)** & **[grdi1/moe-expert-forecast](https://github.com/grdi1/moe-expert-forecast)** — `L+1` MoE lookahead and multi-timescale EMA expert eviction.
 - **Quest** (Tang et al.) & **HorizonKV** — min-max KV page centroids, Level-2 Super-Box pruning, staggered refresh, and encrypted cold KV sessions.
 

@@ -9,7 +9,8 @@ mkdir -p "$ROOT/build"
 
 if [ "$OS" = "Darwin" ]; then
   echo "[build] libmflashkv_io.dylib (macOS Metal + APFS + CommonCrypto AES-256)"
-  clang++ -std=c++20 -O3 -shared -fPIC -fobjc-arc \
+  clang++ -std=c++20 -O3 -march=armv8.5-a -shared -fPIC -fobjc-arc \
+    -install_name @rpath/libmflashkv_io.dylib \
     -framework Foundation -framework Metal \
     "$ROOT/native/mflashkv_io.mm" -o "$ROOT/build/libmflashkv_io.dylib"
 
@@ -26,8 +27,8 @@ if [ "$OS" = "Darwin" ]; then
     PY_INC="$("$PY" -c "import sysconfig; print(sysconfig.get_path('include'))")"
     EXT_SUFFIX="$("$PY" -c "import sysconfig; print(sysconfig.get_config_var('EXT_SUFFIX'))")"
 
-    echo "[build] mflashkv/_cpp_ops${EXT_SUFFIX} (C++20 libmlx primitive)"
-    clang++ -std=c++20 -O3 -shared -fPIC -undefined dynamic_lookup -DNB_DOMAIN=mlx \
+    echo "[build] mflashkv/_cpp_ops${EXT_SUFFIX} (C++20 libmlx primitive + ARM64 NEON)"
+    clang++ -std=c++20 -O3 -march=armv8.5-a -shared -fPIC -undefined dynamic_lookup -DNB_DOMAIN=mlx \
       -I"$ROOT/native" -I"$MLX_DIR/include" -I"$NB_INC" -I"$NB_EXT" -I"$PY_INC" \
       "$ROOT/native/mflashkv_mlx_ops.cpp" "$NB_SRC/nb_combined.cpp" \
       -L"$MLX_DIR/lib" -Wl,-rpath,@loader_path/../mlx/lib -Wl,-rpath,"$MLX_DIR/lib" -lmlx \

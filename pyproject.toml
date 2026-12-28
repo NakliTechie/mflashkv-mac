@@ -3,9 +3,9 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "mflashkv-mac"
-version = "0.3.0"
-description = "Apple Silicon (Metal) MFlashKV runtime with unified SSD streaming for cold KV pages, PLE n-gram tables, and MoE routed experts."
+name = "mlx-nvme"
+version = "0.4.0"
+description = "Unified NVMe SSD streaming runtime for Apple Silicon MLX models: paged KV caches (GQA & MLA), cold MoE experts, and PLE tables."
 readme = "README.md"
 license = "Apache-2.0"
 requires-python = ">=3.12"
@@ -20,10 +20,11 @@ dependencies = [
 cpp = ["nanobind>=2.0"]
 
 [project.scripts]
+mlx-nvme = "mflashkv.cli:main"
 mflashkv = "mflashkv.cli:main"
 
 [tool.setuptools.packages.find]
-include = ["mflashkv*", "eval*"]
+include = ["mlx_nvme*", "mflashkv*", "eval*"]
 
 [tool.setuptools.package-data]
 mflashkv = ["*.dylib", "*.so"]

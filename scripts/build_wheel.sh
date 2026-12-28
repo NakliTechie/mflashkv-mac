@@ -25,7 +25,7 @@ mkdir -p "$ROOT/dist"
 
 # Tag wheel as platform-specific macosx_14_0_arm64 (contains native arm64 .dylib/.so)
 PY_TAG="$("$PY" -c "import sys; print(f'cp{sys.version_info.major}{sys.version_info.minor}')")"
-for whl in "$ROOT"/dist/mflashkv_mac-*-py3-none-any.whl; do
+for whl in "$ROOT"/dist/mlx_nvme-*-py3-none-any.whl "$ROOT"/dist/mflashkv_mac-*-py3-none-any.whl; do
   if [ -f "$whl" ]; then
     NEW_WHL="${whl%-py3-none-any.whl}-${PY_TAG}-${PY_TAG}-macosx_14_0_arm64.whl"
     mv "$whl" "$NEW_WHL"

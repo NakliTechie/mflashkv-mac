@@ -25,6 +25,11 @@ import numpy as np
 from mflashkv.io_engine import MFlashIOEngine
 from mflashkv.safetensors_index import SafetensorsShardIndex, TensorSliceInfo, raw_bytes_to_mlx
 
+try:
+    from mflashkv import _cpp_ops as _CPP_OPS
+except ImportError:
+    _CPP_OPS = None
+
 _TAGS = (
     "gate_proj.weight",
     "gate_proj.scales",
@@ -94,9 +99,13 @@ class LayerExpertStore:
 
         # LRU map: expert_id -> slot index in [0, max_resident_experts)
         self._lru: OrderedDict[int, int] = OrderedDict()
-        # Multi-timescale EMA scores (fast burst + slow domain memory, from moe-expert-forecast)
+        # Multi-timescale EMA + online L->L+1 co-activation tracker (C++ when available)
+        self._tracker = _CPP_OPS.ExpertTracker(self.num_experts) if _CPP_OPS is not None else None
         self._ema_fast = np.zeros(self.num_experts, dtype=np.float32)
         self._ema_slow = np.zeros(self.num_experts, dtype=np.float32)
+        self._last_active: list[int] = []
+        self._pending_prev_eids: list[int] | None = None
+        self._prev_layer_store: LayerExpertStore | None = None
         self._free_slots: list[int] = list(range(self.max_resident_experts - 1, -1, -1))
         self._pending: dict[int, _PendingExpertRead] = {}
         self._draining: list[_PendingExpertRead] = []
@@ -105,28 +114,47 @@ class LayerExpertStore:
     def _evict_one(self, protected: set[int]) -> int:
         """Evict one resident expert (never evicting `protected`) and return its freed slot."""
         if self.eviction_policy == "ema":
-            best_eid = -1
-            best_score = float("inf")
-            for eid in self._lru:
-                if eid in protected:
-                    continue
-                score = 0.4 * float(self._ema_fast[eid]) + 0.6 * float(self._ema_slow[eid])
-                if score < best_score:
-                    best_score = score
-                    best_eid = eid
-            if best_eid >= 0:
-                slot = self._lru.pop(best_eid)
-                self.stats.evictions += 1
-                return slot
+            if self._tracker is not None:
+                best_eid = self._tracker.pick_victim(list(self._lru.keys()), list(protected))
+                if best_eid >= 0:
+                    slot = self._lru.pop(best_eid)
+                    self.stats.evictions += 1
+                    return slot
+            else:
+                best_eid = -1
+                best_score = float("inf")
+                for eid in self._lru:
+                    if eid in protected:
+                        continue
+                    score = 0.4 * float(self._ema_fast[eid]) + 0.6 * float(self._ema_slow[eid])
+                    if score < best_score:
+                        best_score = score
+                        best_eid = eid
+                if best_eid >= 0:
+                    slot = self._lru.pop(best_eid)
+                    self.stats.evictions += 1
+                    return slot
         # Fallback: plain LRU
         for eid in list(self._lru.keys()):
             if eid not in protected:
                 slot = self._lru.pop(eid)
                 self.stats.evictions += 1
                 return slot
-        _, slot = self._lru.popitem(last=False)
-        self.stats.evictions += 1
-        return slot
+        raise RuntimeError(
+            f"LayerExpertStore capacity ({self.max_resident_experts}) is smaller than "
+            f"protected active experts ({len(protected)}); increase experts_per_layer."
+        )
+
+    def record_transition(self, prev_eids: list[int], curr_eids: list[int]) -> None:
+        """Update online L->L+1 co-activation matrix."""
+        if self._tracker is not None:
+            self._tracker.record_transition(prev_eids, curr_eids)
+
+    def predict_next_experts(self, curr_eids: list[int], top_k: int) -> list[int]:
+        """Predict top-K experts for the next MoE layer from learned L->L+1 transitions."""
+        if self._tracker is not None:
+            return list(self._tracker.predict_next(curr_eids, top_k))
+        return []
 
     def _ensure_slab_allocated(self) -> None:
         if self._slab is not None:
@@ -201,6 +229,7 @@ class LayerExpertStore:
         chosen = [int(e) for e in hot_expert_ids[: self.max_resident_experts]]
         if not chosen:
             return
+        protected = set(chosen)
         idx_mx = mx.array(chosen, dtype=mx.int32)
         slots_to_fill: list[int] = []
         for eid in chosen:
@@ -290,12 +319,20 @@ class LayerExpertStore:
 
         unique_needed = sorted(set(int(e) for e in expert_ids))
         protected = set(unique_needed)
-        # Update multi-timescale EMA frequency/recency scores
-        self._ema_fast *= 0.85
-        self._ema_slow *= 0.985
-        for eid in unique_needed:
-            self._ema_fast[eid] += 0.15
-            self._ema_slow[eid] += 0.015
+        self._last_active = unique_needed
+        # Record exact same-token L -> L+1 co-activation transition on previous layer's tracker
+        if self._prev_layer_store is not None and self._pending_prev_eids:
+            self._prev_layer_store.record_transition(self._pending_prev_eids, unique_needed)
+            self._pending_prev_eids = None
+        # Update multi-timescale EMA frequency/recency scores (C++ fast path or NumPy fallback)
+        if self._tracker is not None:
+            self._tracker.record_active(unique_needed)
+        else:
+            self._ema_fast *= 0.85
+            self._ema_slow *= 0.985
+            for eid in unique_needed:
+                self._ema_fast[eid] += 0.15
+                self._ema_slow[eid] += 0.015
 
         to_materialize: list[int] = []
         for eid in unique_needed:
@@ -436,18 +473,6 @@ class SSDSparseMoeBlock(nn.Module):
             out = self._run_slab_gather(x, self.store._slab, idx, w)
             return out + mx.sigmoid(self.shared_expert_gate(x)) * self.shared_expert(x)
 
-        # Training-free L+1 router predictor (only when next layer is not fully resident)
-        if (
-            self.next_layer_gate is not None
-            and self.next_layer_store is not None
-            and not self.next_layer_store._full_loaded
-            and x.shape[1] == 1
-        ):
-            pred_logits = self.next_layer_gate(x.astype(mx.float32))
-            pred_idx = mx.argpartition(-pred_logits, self.top_k - 1, axis=-1)[..., : self.top_k]
-            mx.eval(pred_idx)
-            self.next_layer_store.prefetch_async(np.array(pred_idx).reshape(-1).tolist())
-
         logits = self.gate(x.astype(mx.float32))
         idx = mx.argpartition(-logits, self.top_k - 1, axis=-1)[..., : self.top_k]
         idx = mx.stop_gradient(idx)
@@ -455,9 +480,33 @@ class SSDSparseMoeBlock(nn.Module):
 
         B, S, _ = x.shape
         if B == 1 and S == 1:
-            mx.eval(idx)
-            eids = np.array(idx[0, 0], dtype=np.int32).tolist()
+            # Prefer zero-GPU-cost C++ L->L+1 co-activation predictor once warm;
+            # fall back to next_layer_gate only during cold start, fused into ONE mx.eval sync.
+            need_gate_fallback = (
+                self.next_layer_gate is not None
+                and self.next_layer_store is not None
+                and not self.next_layer_store._full_loaded
+                and not self.store.predict_next_experts(self.store._last_active or [0], 1)
+            )
+            if need_gate_fallback:
+                pred_logits = self.next_layer_gate(x.astype(mx.float32))
+                pred_idx = mx.argpartition(-pred_logits, self.top_k - 1, axis=-1)[..., : self.top_k]
+                mx.eval(idx, pred_idx)
+                eids = np.array(idx[0, 0], dtype=np.int32).tolist()
+                fallback_preds = np.array(pred_idx).reshape(-1).tolist()
+            else:
+                mx.eval(idx)
+                eids = np.array(idx[0, 0], dtype=np.int32).tolist()
+                fallback_preds = []
+
             slab, slot_ids = self.store.ensure_experts_in_slab(eids)
+            if self.next_layer_store is not None and not self.next_layer_store._full_loaded:
+                self.next_layer_store._prev_layer_store = self.store
+                self.next_layer_store._pending_prev_eids = eids
+                coact_preds = self.store.predict_next_experts(eids, self.top_k)
+                preds = coact_preds if coact_preds else fallback_preds
+                if preds:
+                    self.next_layer_store.prefetch_async(preds)
             slot_idx = mx.array(slot_ids, dtype=mx.uint32).reshape(1, 1, self.top_k)
             out = self._run_slab_gather(x, slab, slot_idx, w)
         else:

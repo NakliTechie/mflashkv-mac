@@ -64,12 +64,16 @@ struct PageKeyHash {
     }
 };
 
+struct TicketState;
+
 struct CacheSlot {
     PageKey key{0, 0};
     bool valid = false;
+    bool loading = false;
     uint32_t pin_count = 0;
     int32_t prev = -1; // MRU direction
     int32_t next = -1; // LRU direction
+    std::shared_ptr<TicketState> inflight_ticket;
 };
 
 struct TicketState {
@@ -78,6 +82,7 @@ struct TicketState {
     std::atomic<uint32_t> remaining{0};
     std::atomic<int> error{0};
     Clock::time_point submitted_at;
+    std::vector<std::shared_ptr<TicketState>> deps;
 };
 
 struct IOJob {
@@ -90,7 +95,38 @@ struct IOJob {
     bool is_ple = false;
     uint32_t layer_slot = 0;
     uint32_t page_id = 0;
+    int32_t cache_slot = -1;
 };
+
+static bool pread_all(int fd, void* buf, size_t count, off_t offset) {
+    auto* p = static_cast<uint8_t*>(buf);
+    size_t done = 0;
+    while (done < count) {
+        ssize_t r = ::pread(fd, p + done, count - done, offset + static_cast<off_t>(done));
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (r == 0) return false;
+        done += static_cast<size_t>(r);
+    }
+    return true;
+}
+
+static bool pwrite_all(int fd, const void* buf, size_t count, off_t offset) {
+    const auto* p = static_cast<const uint8_t*>(buf);
+    size_t done = 0;
+    while (done < count) {
+        ssize_t w = ::pwrite(fd, p + done, count - done, offset + static_cast<off_t>(done));
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (w == 0) return false;
+        done += static_cast<size_t>(w);
+    }
+    return true;
+}
 
 // Hardware-accelerated AES-256-CTR transform (symmetric for encrypt & decrypt)
 static bool aes256_ctr_crypt(
@@ -249,23 +285,42 @@ struct MFlashKVEngine {
                 }
             }
 
-            ssize_t r = ::pread(job.fd, job.dst, static_cast<size_t>(job.size),
+            bool ok = pread_all(job.fd, job.dst, static_cast<size_t>(job.size),
                                 static_cast<off_t>(job.offset));
-            if (r != static_cast<ssize_t>(job.size)) {
+            if (!ok) {
                 job.ticket->error.store(-1, std::memory_order_relaxed);
             } else {
                 if (job.is_kv && encrypt_pages) {
                     auto* p = static_cast<uint8_t*>(job.dst);
                     if (!aes256_ctr_crypt(session_key, job.layer_slot, job.page_id, generation, p, p, static_cast<size_t>(job.size))) {
                         job.ticket->error.store(-2, std::memory_order_relaxed);
+                        ok = false;
                     }
                 }
-                if (job.is_kv) {
-                    kv_bytes_read.fetch_add(job.size, std::memory_order_relaxed);
-                } else if (job.is_ple) {
-                    ple_bytes_read.fetch_add(job.size, std::memory_order_relaxed);
-                } else {
-                    expert_bytes_read.fetch_add(job.size, std::memory_order_relaxed);
+                if (ok) {
+                    if (job.is_kv) {
+                        kv_bytes_read.fetch_add(job.size, std::memory_order_relaxed);
+                    } else if (job.is_ple) {
+                        ple_bytes_read.fetch_add(job.size, std::memory_order_relaxed);
+                    } else {
+                        expert_bytes_read.fetch_add(job.size, std::memory_order_relaxed);
+                    }
+                }
+            }
+
+            if (job.is_kv && job.cache_slot >= 0) {
+                std::lock_guard<std::mutex> clk(cache_mu);
+                auto& sl = slots[job.cache_slot];
+                if (sl.inflight_ticket == job.ticket) {
+                    sl.loading = false;
+                    sl.inflight_ticket.reset();
+                    if (!ok) {
+                        auto it = key_to_slot.find(sl.key);
+                        if (it != key_to_slot.end() && it->second == job.cache_slot) {
+                            key_to_slot.erase(it);
+                        }
+                        sl.valid = false;
+                    }
                 }
             }
 
@@ -417,6 +472,7 @@ int mflashkv_put_pages(
         enc_buf.resize(pb);
     }
 
+    // 1. Write all pages to NVMe (using pwrite_all for EINTR / partial-write safety)
     for (uint32_t i = 0; i < count; ++i) {
         uint32_t pid = page_ids[i];
         uint64_t off = eng->page_file_offset(layer_slot, pid);
@@ -428,36 +484,55 @@ int mflashkv_put_pages(
             }
             disk_src = enc_buf.data();
         }
-
-        ssize_t w = ::pwrite(eng->kv_fd, disk_src, pb, static_cast<off_t>(off));
-        if (w != static_cast<ssize_t>(pb)) {
+        if (!pwrite_all(eng->kv_fd, disk_src, pb, static_cast<off_t>(off))) {
             return -2;
         }
         eng->kv_writes.fetch_add(1, std::memory_order_relaxed);
         eng->kv_bytes_written.fetch_add(pb, std::memory_order_relaxed);
+    }
 
-        // Also place in LRU cache (warm)
+    // 2. Update LRU cache under a single lock acquisition; never overwrite a pinned slot in place
+    {
         std::lock_guard<std::mutex> lk(eng->cache_mu);
-        PageKey key{layer_slot, pid};
-        auto it = eng->key_to_slot.find(key);
-        int32_t slot = -1;
-        if (it != eng->key_to_slot.end()) {
-            slot = it->second;
-            eng->lru_detach(slot);
-            eng->lru_push_front(slot);
-        } else {
-            slot = eng->alloc_or_evict_slot();
-            if (slot >= 0) {
-                eng->slots[slot].key = key;
-                eng->slots[slot].valid = true;
-                eng->key_to_slot[key] = slot;
+        for (uint32_t i = 0; i < count; ++i) {
+            uint32_t pid = page_ids[i];
+            const uint8_t* page_src = src + static_cast<size_t>(i) * pb;
+            PageKey key{layer_slot, pid};
+            auto it = eng->key_to_slot.find(key);
+            int32_t slot = -1;
+            if (it != eng->key_to_slot.end()) {
+                int32_t existing = it->second;
+                if (eng->slots[existing].pin_count == 0 && !eng->slots[existing].loading) {
+                    slot = existing;
+                    eng->lru_detach(slot);
+                    eng->lru_push_front(slot);
+                } else {
+                    eng->key_to_slot.erase(it);
+                    slot = eng->alloc_or_evict_slot();
+                    if (slot >= 0) {
+                        eng->slots[slot].key = key;
+                        eng->slots[slot].valid = true;
+                        eng->slots[slot].loading = false;
+                        eng->slots[slot].inflight_ticket.reset();
+                        eng->key_to_slot[key] = slot;
+                    }
+                }
+            } else {
+                slot = eng->alloc_or_evict_slot();
+                if (slot >= 0) {
+                    eng->slots[slot].key = key;
+                    eng->slots[slot].valid = true;
+                    eng->slots[slot].loading = false;
+                    eng->slots[slot].inflight_ticket.reset();
+                    eng->key_to_slot[key] = slot;
+                }
             }
-        }
-        if (slot >= 0) {
-            std::memcpy(eng->pool_ptr + static_cast<size_t>(slot) * pb, page_src, pb);
-        }
-        if (out_cache_slots) {
-            out_cache_slots[i] = slot;
+            if (slot >= 0) {
+                std::memcpy(eng->pool_ptr + static_cast<size_t>(slot) * pb, page_src, pb);
+            }
+            if (out_cache_slots) {
+                out_cache_slots[i] = slot;
+            }
         }
     }
     // Keep in-RAM block index populated in C++ (avoids per-page Python ctypes loops)
@@ -525,6 +600,8 @@ uint64_t mflashkv_prefetch_kv_async(
         return 0;
     }
 
+    auto tstate = std::make_shared<TicketState>();
+    tstate->submitted_at = Clock::now();
     std::vector<IOJob> misses;
     misses.reserve(count);
 
@@ -539,6 +616,9 @@ uint64_t mflashkv_prefetch_kv_async(
                 eng->lru_detach(s);
                 eng->lru_push_front(s);
                 out_cache_slots[i] = s;
+                if (eng->slots[s].loading && eng->slots[s].inflight_ticket) {
+                    tstate->deps.push_back(eng->slots[s].inflight_ticket);
+                }
                 eng->kv_hits.fetch_add(1, std::memory_order_relaxed);
             } else {
                 int32_t s = eng->alloc_or_evict_slot();
@@ -548,6 +628,8 @@ uint64_t mflashkv_prefetch_kv_async(
                 }
                 eng->slots[s].key = key;
                 eng->slots[s].valid = true;
+                eng->slots[s].loading = true;
+                eng->slots[s].inflight_ticket = tstate;
                 eng->slots[s].pin_count++;
                 eng->key_to_slot[key] = s;
                 out_cache_slots[i] = s;
@@ -558,21 +640,21 @@ uint64_t mflashkv_prefetch_kv_async(
                 job.offset = eng->page_file_offset(layer_slot, page_ids[i]);
                 job.size = eng->cfg.page_bytes;
                 job.dst = eng->pool_ptr + static_cast<size_t>(s) * eng->cfg.page_bytes;
+                job.ticket = tstate;
                 job.is_kv = true;
                 job.layer_slot = layer_slot;
                 job.page_id = page_ids[i];
+                job.cache_slot = s;
                 misses.push_back(job);
             }
         }
     }
 
-    if (misses.empty()) {
-        return 0; // All hits — zero SSD I/O needed
+    if (misses.empty() && tstate->deps.empty()) {
+        return 0; // All ready hits — zero SSD I/O needed
     }
 
-    auto tstate = std::make_shared<TicketState>();
     tstate->remaining.store(static_cast<uint32_t>(misses.size()), std::memory_order_relaxed);
-    tstate->submitted_at = Clock::now();
 
     uint64_t tid = 0;
     {
@@ -581,14 +663,15 @@ uint64_t mflashkv_prefetch_kv_async(
         eng->tickets[tid] = tstate;
     }
 
-    {
-        std::lock_guard<std::mutex> lk(eng->io_mu);
-        for (auto& j : misses) {
-            j.ticket = tstate;
-            eng->high_q.push_back(std::move(j));
+    if (!misses.empty()) {
+        {
+            std::lock_guard<std::mutex> lk(eng->io_mu);
+            for (auto& j : misses) {
+                eng->high_q.push_back(std::move(j));
+            }
         }
+        eng->io_cv.notify_all();
     }
-    eng->io_cv.notify_all();
     return tid;
 }
 
@@ -604,6 +687,15 @@ int mflashkv_wait(MFlashKVEngine* eng, uint64_t ticket) {
     }
 
     auto t0 = Clock::now();
+    int err = 0;
+    for (auto& dep : tstate->deps) {
+        std::unique_lock<std::mutex> dlk(dep->mu);
+        dep->cv.wait(dlk, [&]() {
+            return dep->remaining.load(std::memory_order_acquire) == 0;
+        });
+        int de = dep->error.load(std::memory_order_relaxed);
+        if (de != 0 && err == 0) err = de;
+    }
     {
         std::unique_lock<std::mutex> lk(tstate->mu);
         tstate->cv.wait(lk, [&]() {
@@ -613,7 +705,8 @@ int mflashkv_wait(MFlashKVEngine* eng, uint64_t ticket) {
     uint64_t wait_us = static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - t0).count());
     eng->total_wait_us.fetch_add(wait_us, std::memory_order_relaxed);
-    return tstate->error.load(std::memory_order_relaxed);
+    int own_err = tstate->error.load(std::memory_order_relaxed);
+    return own_err != 0 ? own_err : err;
 }
 
 void mflashkv_unpin_slots(MFlashKVEngine* eng, const int32_t* cache_slots, uint32_t count) {
