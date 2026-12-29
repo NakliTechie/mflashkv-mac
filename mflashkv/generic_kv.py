@@ -42,18 +42,26 @@ class GenericSSDKVCache:
         refresh_interval: int = 16,
         dtype: mx.Dtype = mx.bfloat16,
         use_cpp_ops: bool = True,
+        use_bc5_tmu: bool = False,
     ) -> None:
         self.engine = engine
         self.layer_slot = layer_slot
         self.n_kv_heads = n_kv_heads
         self.head_dim = head_dim
         self.tokens_per_page = tokens_per_page
-        self.use_bf16_pages = use_bf16_pages
+        self.use_bc5_tmu = bool(use_bc5_tmu)
+        self.use_bf16_pages = bool(use_bf16_pages) and not self.use_bc5_tmu
         self.dtype = dtype
         self.use_cpp_ops = bool(use_cpp_ops and _CPP_OPS is not None)
 
-        elem_bytes = 2 if use_bf16_pages else 1
-        self.raw_page_bytes = tokens_per_page * 2 * n_kv_heads * head_dim * elem_bytes
+        if self.use_bc5_tmu:
+            if tokens_per_page != 4 or (head_dim % 4) != 0:
+                raise ValueError("BC5 TMU mode requires tokens_per_page==4 and head_dim % 4 == 0.")
+            # 16 bytes per 4x4 K/V block = 4 bits/val (exact 2x smaller than FP8, 4x vs BF16)
+            self.raw_page_bytes = 4 * n_kv_heads * head_dim
+        else:
+            elem_bytes = 2 if self.use_bf16_pages else 1
+            self.raw_page_bytes = tokens_per_page * 2 * n_kv_heads * head_dim * elem_bytes
         if self.raw_page_bytes > engine.page_bytes:
             raise ValueError(
                 f"raw_page_bytes ({self.raw_page_bytes}) > engine.page_bytes ({engine.page_bytes})"
@@ -129,6 +137,16 @@ class GenericSSDKVCache:
 
     def _unpack_pages(self, raw_padded: np.ndarray, pids: np.ndarray) -> tuple[mx.array, mx.array]:
         n_pages = raw_padded.shape[0]
+        if self.use_bc5_tmu:
+            k_u16, v_u16 = self.engine.bc5_tmu_unpack_kv(
+                raw_padded, self._page_scales[pids], n_pages, self.n_kv_heads, self.head_dim
+            )
+            k = mx.array(k_u16).view(mx.bfloat16)[None]
+            v = mx.array(v_u16).view(mx.bfloat16)[None]
+            if self.dtype != mx.bfloat16:
+                k = k.astype(self.dtype)
+                v = v.astype(self.dtype)
+            return k, v
         raw = raw_padded[:, : self.raw_page_bytes]
         if self.use_bf16_pages:
             arr = mx.array(
@@ -148,7 +166,7 @@ class GenericSSDKVCache:
         return k, v
 
     def _gather_pages(self, pids: np.ndarray) -> tuple[mx.array, mx.array]:
-        if self.use_cpp_ops and _CPP_OPS is not None:
+        if not self.use_bc5_tmu and self.use_cpp_ops and _CPP_OPS is not None:
             pids_mx = mx.array(pids, dtype=mx.uint32)
             k_p, v_p = _CPP_OPS.gather_pages_kv(
                 self.engine.handle_ptr,
@@ -198,7 +216,22 @@ class GenericSSDKVCache:
         if n_new > 0:
             n_flush = n_new * self.tokens_per_page
             start_pid = self.n_complete_pages
-            if self.use_cpp_ops and _CPP_OPS is not None:
+            if self.use_bc5_tmu:
+                kf = k_tok[:n_flush].astype(mx.bfloat16).view(mx.uint16)
+                vf = v_tok[:n_flush].astype(mx.bfloat16).view(mx.uint16)
+                mx.eval(kf, vf)
+                raw, scales = self.engine.bc5_pack_kv(
+                    np.array(kf, dtype=np.uint16, copy=False),
+                    np.array(vf, dtype=np.uint16, copy=False),
+                    n_new,
+                    self.n_kv_heads,
+                    self.head_dim,
+                )
+                self._ensure_scale_cap(start_pid + n_new)
+                self._page_scales[start_pid : start_pid + n_new] = scales
+                pids = np.arange(start_pid, start_pid + n_new, dtype=np.uint32)
+                self.engine.put_pages(self.layer_slot, pids, raw)
+            elif self.use_cpp_ops and _CPP_OPS is not None:
                 scales_mx = _CPP_OPS.put_pages_kv(
                     self.engine.handle_ptr,
                     self.layer_slot,
@@ -396,9 +429,13 @@ def make_ssd_prompt_cache(
     attn0 = layers[0].self_attn
     n_kv_heads = int(getattr(attn0, "n_kv_heads", getattr(attn0, "num_key_value_heads", 8)))
     head_dim = int(getattr(attn0, "head_dim", 128))
+    use_bc5 = kv_dtype == "bc5"
     use_bf16 = kv_dtype == "bf16"
-    elem_bytes = 2 if use_bf16 else 1
-    raw_pb = TOKENS_PER_PAGE * 2 * n_kv_heads * head_dim * elem_bytes
+    if use_bc5:
+        raw_pb = 4 * n_kv_heads * head_dim
+    else:
+        elem_bytes = 2 if use_bf16 else 1
+        raw_pb = TOKENS_PER_PAGE * 2 * n_kv_heads * head_dim * elem_bytes
     page_bytes = _align_up_4k(raw_pb)
     cap_pages = max(64, (cache_capacity_mb * 1024 * 1024) // page_bytes)
 
@@ -423,6 +460,7 @@ def make_ssd_prompt_cache(
             sbox_pages=sbox_pages,
             refresh_interval=refresh_interval,
             use_cpp_ops=use_cpp_ops,
+            use_bc5_tmu=use_bc5,
         )
         for i in range(n_layers)
     ]

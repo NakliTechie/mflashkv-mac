@@ -144,6 +144,28 @@ int mflashkv_thermal_state(void);
 int mflashkv_save_session_index(MFlashKVEngine* eng, const char* index_path);
 int mflashkv_load_session_index(MFlashKVEngine* eng, const char* index_path);
 
+// Hardware Metal TMU BC5_RGSnorm (4 bits/val) KV pack & unpack (macOS Apple Silicon).
+int mflashkv_bc5_pack_kv(
+    const uint16_t* k_bf16,
+    const uint16_t* v_bf16,
+    uint32_t n_pages,
+    uint32_t n_kv_heads,
+    uint32_t head_dim,
+    uint32_t page_bytes,
+    uint8_t* out_pages,
+    float* out_scales
+);
+int mflashkv_bc5_tmu_unpack_kv(
+    const uint8_t* in_pages,
+    const float* scales,
+    uint32_t n_pages,
+    uint32_t n_kv_heads,
+    uint32_t head_dim,
+    uint32_t page_bytes,
+    uint16_t* out_k_bf16,
+    uint16_t* out_v_bf16
+);
+
 #ifdef __cplusplus
 }
 #endif

@@ -158,6 +158,13 @@ def _load_library(lib_path: Path | None = None) -> ctypes.CDLL:
     lib.mflashkv_load_session_index.argtypes = [vp, ctypes.c_char_p]
     lib.mflashkv_load_session_index.restype = ctypes.c_int
 
+    if hasattr(lib, "mflashkv_bc5_pack_kv"):
+        lib.mflashkv_bc5_pack_kv.argtypes = [vp, vp, u32, u32, u32, u32, vp, vp]
+        lib.mflashkv_bc5_pack_kv.restype = ctypes.c_int
+    if hasattr(lib, "mflashkv_bc5_tmu_unpack_kv"):
+        lib.mflashkv_bc5_tmu_unpack_kv.argtypes = [vp, vp, u32, u32, u32, u32, vp, vp]
+        lib.mflashkv_bc5_tmu_unpack_kv.restype = ctypes.c_int
+
     return lib
 
 
@@ -419,6 +426,64 @@ class MFlashIOEngine:
     @property
     def has_evictions(self) -> bool:
         return bool(self._lib.mflashkv_eviction_count(self._handle) > 0)
+
+    def bc5_pack_kv(
+        self,
+        k_bf16_u16: np.ndarray,
+        v_bf16_u16: np.ndarray,
+        n_pages: int,
+        n_kv_heads: int,
+        head_dim: int,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Pack BF16 K/V [n_pages*4, n_kv_heads, head_dim] into BC5_RGSnorm pages (4 bits/val)."""
+        if not hasattr(self._lib, "mflashkv_bc5_pack_kv"):
+            raise RuntimeError("BC5 TMU support requires macOS Metal libmflashkv_io.dylib.")
+        k_c = np.ascontiguousarray(k_bf16_u16, dtype=np.uint16)
+        v_c = np.ascontiguousarray(v_bf16_u16, dtype=np.uint16)
+        out_pages = np.empty((n_pages, self.page_bytes), dtype=np.uint8)
+        out_scales = np.empty((n_pages, 2, n_kv_heads), dtype=np.float32)
+        rc = self._lib.mflashkv_bc5_pack_kv(
+            k_c.ctypes.data,
+            v_c.ctypes.data,
+            int(n_pages),
+            int(n_kv_heads),
+            int(head_dim),
+            int(self.page_bytes),
+            out_pages.ctypes.data,
+            out_scales.ctypes.data,
+        )
+        if rc != 0:
+            raise RuntimeError(f"mflashkv_bc5_pack_kv failed rc={rc}")
+        return out_pages, out_scales
+
+    def bc5_tmu_unpack_kv(
+        self,
+        raw_pages: np.ndarray,
+        scales: np.ndarray,
+        n_pages: int,
+        n_kv_heads: int,
+        head_dim: int,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Decode BC5_RGSnorm pages via Apple Silicon Metal hardware TMU into [n_kv_heads, n_pages*4, head_dim] BF16 u16."""
+        if not hasattr(self._lib, "mflashkv_bc5_tmu_unpack_kv"):
+            raise RuntimeError("BC5 TMU support requires macOS Metal libmflashkv_io.dylib.")
+        raw_c = np.ascontiguousarray(raw_pages, dtype=np.uint8)
+        sc_c = np.ascontiguousarray(scales, dtype=np.float32)
+        out_k = np.empty((n_kv_heads, n_pages * 4, head_dim), dtype=np.uint16)
+        out_v = np.empty((n_kv_heads, n_pages * 4, head_dim), dtype=np.uint16)
+        rc = self._lib.mflashkv_bc5_tmu_unpack_kv(
+            raw_c.ctypes.data,
+            sc_c.ctypes.data,
+            int(n_pages),
+            int(n_kv_heads),
+            int(head_dim),
+            int(self.page_bytes),
+            out_k.ctypes.data,
+            out_v.ctypes.data,
+        )
+        if rc != 0:
+            raise RuntimeError(f"mflashkv_bc5_tmu_unpack_kv failed rc={rc}")
+        return out_k, out_v
 
     def save_session_index(self, index_path: str | Path) -> None:
         rc = self._lib.mflashkv_save_session_index(

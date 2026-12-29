@@ -8,11 +8,11 @@ OS="$(uname -s)"
 mkdir -p "$ROOT/build"
 
 if [ "$OS" = "Darwin" ]; then
-  echo "[build] libmflashkv_io.dylib (macOS Metal + APFS + CommonCrypto AES-256)"
+  echo "[build] libmflashkv_io.dylib (macOS Metal + BC5 TMU + APFS + CommonCrypto AES-256)"
   clang++ -std=c++20 -O3 -march=armv8.5-a -shared -fPIC -fobjc-arc \
     -install_name @rpath/libmflashkv_io.dylib \
     -framework Foundation -framework Metal \
-    "$ROOT/native/mflashkv_io.mm" -o "$ROOT/build/libmflashkv_io.dylib"
+    "$ROOT/native/mflashkv_io.mm" "$ROOT/native/mflashkv_bc5_tmu.mm" -o "$ROOT/build/libmflashkv_io.dylib"
 
   echo "[build] ssd_microbench"
   clang++ -std=c++20 -O3 -fobjc-arc \

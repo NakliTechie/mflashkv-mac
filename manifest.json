@@ -45,7 +45,7 @@
     },
     {
       "name": "generate",
-      "cli": "mlx-nvme generate --model <path> --prompt <text> [--kv-dtype bf16|fp8] [--indexer trained|quest] [--speculative] [--encrypt-kv] [--session-dir <dir>] [--session-id <id>] [--ram-budget-gb <G>] [--no-cpp-ops] [--json]",
+      "cli": "mlx-nvme generate --model <path> --prompt <text> [--kv-dtype bf16|fp8|bc5] [--indexer trained|quest] [--speculative] [--encrypt-kv] [--session-dir <dir>] [--session-id <id>] [--ram-budget-gb <G>] [--no-cpp-ops] [--json]",
       "purpose": "Generate text using Qwen4 or any mlx-lm GQA model with NVMe-paged KV cache.",
       "delegable": true,
       "idempotent": true,
@@ -53,7 +53,7 @@
     },
     {
       "name": "serve",
-      "cli": "mlx-nvme serve --model <path> [--host 127.0.0.1] [--port 8080] [--kv-dtype bf16|fp8] [--indexer trained|quest] [--speculative] [--encrypt-kv] [--session-dir <dir>] [--max-sessions 4] [--ram-budget-gb <G>] [--no-cpp-ops] [--json]",
+      "cli": "mlx-nvme serve --model <path> [--host 127.0.0.1] [--port 8080] [--kv-dtype bf16|fp8|bc5] [--indexer trained|quest] [--speculative] [--encrypt-kv] [--session-dir <dir>] [--max-sessions 4] [--ram-budget-gb <G>] [--no-cpp-ops] [--json]",
       "purpose": "Start a local OpenAI-compatible HTTP server (/health, /v1/models, /v1/chat/completions, GET /v1/sessions, POST /v1/sessions/save, POST /v1/sessions/fork, POST /v1/sessions/reset).",
       "delegable": false,
       "idempotent": false,
