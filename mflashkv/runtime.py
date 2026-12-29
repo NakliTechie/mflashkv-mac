@@ -33,6 +33,7 @@ def load_mflashkv_model(
     offload_ple: bool = True,
     offload_experts: bool = True,
     experts_per_layer_cache: int = 32,
+    ple_hot_cache_mb: float = 64.0,
 ) -> tuple[Any, SafetensorsShardIndex, dict[str, Any]]:
     """Load Qwen4-35B-A3B with only always-resident weights in RAM (~4.2 GB).
 
@@ -111,6 +112,7 @@ def load_mflashkv_model(
                     layer_idx=i,
                     group_size=group_size,
                     bits=bits,
+                    hot_cache_mb=ple_hot_cache_mb,
                 )
 
     # Wire SSD MoE expert streamers + L+1 router lookahead

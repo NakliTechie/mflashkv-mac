@@ -425,6 +425,20 @@ def make_ssd_prompt_cache(
     writeback: bool = False,
 ) -> tuple[list[GenericSSDKVCache], MFlashIOEngine]:
     """Create a model-agnostic NVMe-paged KV cache list for any standard mlx-lm GQA/MHA model."""
+    if kv_dtype in ("phase2", "phase1.5"):
+        from mflashkv.phase_attn import make_phase_attn_cache
+
+        engine = MFlashIOEngine(
+            kv_store_path=kv_store_path,
+            num_kv_layers=1,
+            page_bytes=4096,
+            cache_capacity_pages=16,
+            io_threads=1,
+            use_metal_shared=False,
+            writeback=True,
+        )
+        return make_phase_attn_cache(model, preset=kv_dtype), engine
+
     layers = model.layers
     n_layers = len(layers)
     attn0 = layers[0].self_attn
