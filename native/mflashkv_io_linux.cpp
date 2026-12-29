@@ -703,6 +703,10 @@ int mflashkv_thermal_state(void) {
     return 0;
 }
 
+int mflashkv_flush_dirty(MFlashKVEngine* eng) {
+    return eng ? 0 : -1;
+}
+
 int mflashkv_save_session_index(MFlashKVEngine* eng, const char* index_path) {
     return mflashkv_detail::save_session_index_impl(eng, index_path, kHeaderMagic);
 }

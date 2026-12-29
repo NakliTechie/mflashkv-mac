@@ -71,6 +71,7 @@ struct CacheSlot {
     PageKey key{0, 0};
     bool valid = false;
     bool loading = false;
+    bool dirty = false;
     uint32_t pin_count = 0;
     int32_t prev = -1; // MRU direction
     int32_t next = -1; // LRU direction
@@ -196,6 +197,7 @@ struct MFlashKVEngine {
     int kv_rd_fd = -1; // Dedicated O_RDONLY + F_NOCACHE descriptor for lower APFS P99 read latency
     uint64_t generation = 1;
     bool encrypt_pages = false;
+    bool writeback_mode = false;
     uint8_t session_key[32]{};
 
     // Contiguous page-aligned cache pool
@@ -266,6 +268,32 @@ struct MFlashKVEngine {
         if (lru_tail == -1) lru_tail = s;
     }
 
+    // Flush a single dirty cache slot to APFS NVMe (must hold cache_mu).
+    bool flush_slot_to_disk(int32_t s) {
+        if (s < 0 || !slots[s].valid || !slots[s].dirty) return true;
+        const size_t pb = cfg.page_bytes;
+        const uint32_t layer_slot = slots[s].key.layer_slot;
+        const uint32_t pid = slots[s].key.page_id;
+        const uint64_t off = page_file_offset(layer_slot, pid);
+        const uint8_t* page_src = pool_ptr + static_cast<size_t>(s) * pb;
+        const uint8_t* disk_src = page_src;
+        std::vector<uint8_t> enc_buf;
+        if (encrypt_pages) {
+            enc_buf.resize(pb);
+            if (!aes256_ctr_crypt(session_key, layer_slot, pid, generation, page_src, enc_buf.data(), pb)) {
+                return false;
+            }
+            disk_src = enc_buf.data();
+        }
+        if (!pwrite_all(kv_fd, disk_src, pb, static_cast<off_t>(off))) {
+            return false;
+        }
+        slots[s].dirty = false;
+        kv_writes.fetch_add(1, std::memory_order_relaxed);
+        kv_bytes_written.fetch_add(pb, std::memory_order_relaxed);
+        return true;
+    }
+
     // Must hold cache_mu. Returns -1 if all slots are pinned.
     int32_t alloc_or_evict_slot() {
         if (used_pages < cfg.cache_capacity_pages) {
@@ -278,11 +306,15 @@ struct MFlashKVEngine {
         while (cur != -1) {
             if (slots[cur].pin_count == 0) {
                 if (slots[cur].valid) {
+                    if (slots[cur].dirty) {
+                        if (!flush_slot_to_disk(cur)) return -1;
+                    }
                     auto it = key_to_slot.find(slots[cur].key);
                     if (it != key_to_slot.end() && it->second == cur) {
                         key_to_slot.erase(it);
                     }
                     slots[cur].valid = false;
+                    slots[cur].dirty = false;
                     kv_evictions.fetch_add(1, std::memory_order_relaxed);
                 }
                 lru_detach(cur);
@@ -391,6 +423,7 @@ MFlashKVEngine* mflashkv_create(const MFlashKVConfig* cfg) {
 
     // Open or create 4 KiB-aligned APFS KV backing file with F_NOCACHE
     eng->encrypt_pages = (cfg->encrypt_pages != 0);
+    eng->writeback_mode = (cfg->writeback_mode != 0);
     if (eng->encrypt_pages) {
         ::arc4random_buf(eng->session_key, sizeof(eng->session_key));
     }
@@ -520,6 +553,88 @@ int mflashkv_put_pages(
     if (!eng || layer_slot >= eng->cfg.num_kv_layers || !page_ids || !src_pages) return -1;
     const uint8_t* src = static_cast<const uint8_t*>(src_pages);
     const size_t pb = eng->cfg.page_bytes;
+
+    // 0. Write-back RAM-headroom spill gate: keep hot pages in unified RAM with 0 NVMe writes
+    //    until LRU eviction or explicit mflashkv_flush_dirty / mflashkv_save_session_index.
+    if (eng->writeback_mode) {
+        std::lock_guard<std::mutex> lk(eng->cache_mu);
+        std::vector<uint8_t> enc_buf;
+        for (uint32_t i = 0; i < count; ++i) {
+            uint32_t pid = page_ids[i];
+            const uint8_t* page_src = src + static_cast<size_t>(i) * pb;
+            PageKey key{layer_slot, pid};
+            auto it = eng->key_to_slot.find(key);
+            int32_t slot = -1;
+            if (it != eng->key_to_slot.end()) {
+                int32_t existing = it->second;
+                if (eng->slots[existing].pin_count == 0 && !eng->slots[existing].loading) {
+                    slot = existing;
+                    eng->lru_detach(slot);
+                    eng->lru_push_front(slot);
+                } else {
+                    eng->key_to_slot.erase(it);
+                    eng->slots[existing].valid = false;
+                    eng->slots[existing].dirty = false;
+                    slot = eng->alloc_or_evict_slot();
+                    if (slot >= 0) {
+                        eng->slots[slot].key = key;
+                        eng->slots[slot].valid = true;
+                        eng->slots[slot].loading = false;
+                        eng->slots[slot].inflight_ticket.reset();
+                        eng->key_to_slot[key] = slot;
+                    }
+                }
+            } else {
+                slot = eng->alloc_or_evict_slot();
+                if (slot >= 0) {
+                    eng->slots[slot].key = key;
+                    eng->slots[slot].valid = true;
+                    eng->slots[slot].loading = false;
+                    eng->slots[slot].inflight_ticket.reset();
+                    eng->key_to_slot[key] = slot;
+                }
+            }
+            if (slot >= 0) {
+                std::memcpy(eng->pool_ptr + static_cast<size_t>(slot) * pb, page_src, pb);
+                eng->slots[slot].dirty = true;
+            } else {
+                // All LRU slots pinned: write directly to NVMe so no data is lost
+                uint64_t off = eng->page_file_offset(layer_slot, pid);
+                const uint8_t* disk_src = page_src;
+                if (eng->encrypt_pages) {
+                    enc_buf.resize(pb);
+                    if (!aes256_ctr_crypt(eng->session_key, layer_slot, pid, eng->generation, page_src, enc_buf.data(), pb)) {
+                        return -3;
+                    }
+                    disk_src = enc_buf.data();
+                }
+                if (!pwrite_all(eng->kv_fd, disk_src, pb, static_cast<off_t>(off))) return -2;
+                eng->kv_writes.fetch_add(1, std::memory_order_relaxed);
+                eng->kv_bytes_written.fetch_add(pb, std::memory_order_relaxed);
+            }
+            if (out_cache_slots) out_cache_slots[i] = slot;
+        }
+        // Update 128 B/page in-RAM block index
+        {
+            std::lock_guard<std::mutex> ilk(eng->index_mu);
+            auto& vec = eng->block_index[layer_slot];
+            uint32_t max_pid = 0;
+            for (uint32_t i = 0; i < count; ++i) {
+                if (page_ids[i] > max_pid) max_pid = page_ids[i];
+            }
+            if (count > 0 && max_pid >= vec.size()) {
+                vec.resize(max_pid + 1);
+            }
+            for (uint32_t i = 0; i < count; ++i) {
+                uint32_t pid = page_ids[i];
+                auto& e = vec[pid];
+                e.page_id = pid;
+                e.token_start = pid * 4;
+                e.valid_tokens = 4;
+            }
+        }
+        return 0;
+    }
 
     // 1. Write all pages to NVMe: coalesce contiguous file-offset runs into one pwrite_all,
     //    and dispatch non-contiguous multi-page batches in parallel via GCD (N0 bit-exact).
@@ -963,7 +1078,21 @@ int mflashkv_thermal_state(void) {
     return query_macos_thermal_state_cached();
 }
 
+int mflashkv_flush_dirty(MFlashKVEngine* eng) {
+    if (!eng) return -1;
+    std::lock_guard<std::mutex> lk(eng->cache_mu);
+    for (uint32_t s = 0; s < eng->used_pages; ++s) {
+        if (eng->slots[s].valid && eng->slots[s].dirty) {
+            if (!eng->flush_slot_to_disk(static_cast<int32_t>(s))) return -2;
+        }
+    }
+    return 0;
+}
+
 int mflashkv_save_session_index(MFlashKVEngine* eng, const char* index_path) {
+    if (!eng || !index_path) return -1;
+    int frc = mflashkv_flush_dirty(eng);
+    if (frc != 0) return frc;
     return mflashkv_detail::save_session_index_impl(eng, index_path, kHeaderMagic);
 }
 

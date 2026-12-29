@@ -19,6 +19,7 @@ class _MFlashKVConfig(ctypes.Structure):
         ("use_metal_shared", ctypes.c_uint32),
         ("encrypt_pages", ctypes.c_uint32),
         ("open_existing", ctypes.c_uint32),
+        ("writeback_mode", ctypes.c_uint32),
     ]
 
 
@@ -152,6 +153,10 @@ def _load_library(lib_path: Path | None = None) -> ctypes.CDLL:
         lib.mflashkv_thermal_state.argtypes = []
         lib.mflashkv_thermal_state.restype = ctypes.c_int
 
+    if hasattr(lib, "mflashkv_flush_dirty"):
+        lib.mflashkv_flush_dirty.argtypes = [vp]
+        lib.mflashkv_flush_dirty.restype = ctypes.c_int
+
     lib.mflashkv_save_session_index.argtypes = [vp, ctypes.c_char_p]
     lib.mflashkv_save_session_index.restype = ctypes.c_int
 
@@ -186,6 +191,7 @@ class MFlashIOEngine:
         use_metal_shared: bool = True,
         encrypt_pages: bool = False,
         open_existing: bool = False,
+        writeback: bool = False,
         lib_path: Path | None = None,
     ) -> None:
         self._lib = _load_library(lib_path)
@@ -194,6 +200,7 @@ class MFlashIOEngine:
         self.page_bytes = page_bytes
         self.cache_capacity_pages = cache_capacity_pages
         self.encrypt_pages = encrypt_pages
+        self.writeback = bool(writeback)
 
         cfg = _MFlashKVConfig(
             kv_store_path=str(self.kv_store_path).encode("utf-8"),
@@ -204,6 +211,7 @@ class MFlashIOEngine:
             use_metal_shared=1 if use_metal_shared else 0,
             encrypt_pages=1 if encrypt_pages else 0,
             open_existing=1 if open_existing else 0,
+            writeback_mode=1 if writeback else 0,
         )
         self._handle = self._lib.mflashkv_create(ctypes.byref(cfg))
         if not self._handle:
@@ -606,6 +614,13 @@ class MFlashIOEngine:
         if rc != 0:
             raise RuntimeError(f"mflashkv_bc5_tmu_sdpa_decode failed rc={rc}")
         return out
+
+    def flush(self) -> None:
+        """Flush all dirty write-back RAM pages to APFS NVMe."""
+        if getattr(self, "_handle", None) and hasattr(self._lib, "mflashkv_flush_dirty"):
+            rc = self._lib.mflashkv_flush_dirty(self._handle)
+            if rc != 0:
+                raise RuntimeError(f"mflashkv_flush_dirty failed rc={rc}")
 
     def save_session_index(self, index_path: str | Path) -> None:
         rc = self._lib.mflashkv_save_session_index(

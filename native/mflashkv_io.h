@@ -24,6 +24,7 @@ typedef struct MFlashKVConfig {
     uint32_t use_metal_shared;     // 1 = allocate cache pool as MTLBuffer(storageModeShared)
     uint32_t encrypt_pages;        // 1 = AES-256-CTR encrypt every KV page on disk & crypto-shred key on destroy
     uint32_t open_existing;        // 1 = reopen existing KV backing file without O_TRUNC (session resume)
+    uint32_t writeback_mode;       // 1 = keep hot KV pages in RAM LRU with 0 NVMe writes until eviction/flush
 } MFlashKVConfig;
 
 // 128-byte in-RAM block index entry per (layer, page)
@@ -140,7 +141,8 @@ uint64_t mflashkv_eviction_count(MFlashKVEngine* eng);
 // Current host thermal state: 0=nominal, 1=fair, 2=serious (QD/2), 3=critical (QD=1).
 int mflashkv_thermal_state(void);
 
-// Atomic cold session persistence: fsync KV store + write/load block index atomically.
+// Atomic cold session persistence: flush dirty pages + fsync KV store + write/load block index atomically.
+int mflashkv_flush_dirty(MFlashKVEngine* eng);
 int mflashkv_save_session_index(MFlashKVEngine* eng, const char* index_path);
 int mflashkv_load_session_index(MFlashKVEngine* eng, const char* index_path);
 

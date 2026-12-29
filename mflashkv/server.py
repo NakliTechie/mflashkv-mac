@@ -154,11 +154,13 @@ class MFlashRunner:
         max_sessions: int = 4,
         use_cpp_ops: bool = True,
         ram_budget_gb: float = 0.0,
+        writeback: bool = True,
     ) -> None:
         self.model_spec = str(model_dir)
         self.model_dir = Path(model_dir)
         self.model_name = self.model_dir.name
         self.kv_dtype = kv_dtype
+        self.writeback = bool(writeback)
         self.ram_budget_gb = max(0.0, float(ram_budget_gb))
         if self.ram_budget_gb > 0.0:
             budget_bytes = int(self.ram_budget_gb * 1024 * 1024 * 1024)
@@ -310,6 +312,7 @@ class MFlashRunner:
         r.encrypt_pages = encrypt_pages
         r.max_sessions = max(1, int(max_sessions))
         r.use_cpp_ops = bool(use_cpp_ops)
+        r.writeback = True
         r.is_qwen4 = False
         r.shard_index = None
         r.engine = None
@@ -920,6 +923,7 @@ class MFlashRunner:
                         kv_dtype=self.kv_dtype,
                         encrypt_pages=self.encrypt_pages,
                         use_cpp_ops=self.use_cpp_ops,
+                        writeback=getattr(self, "writeback", True),
                     )
                     slot = _SessionSlot(
                         session_id=sid,

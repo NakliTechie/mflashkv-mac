@@ -162,8 +162,10 @@ def cmd_generate(args: argparse.Namespace) -> int:
             speculative=args.speculative,
             encrypt_pages=args.encrypt_kv,
             session_dir=args.session_dir,
+            kv_store_dir=args.kv_store_dir,
             use_cpp_ops=not args.no_cpp_ops,
             ram_budget_gb=args.ram_budget_gb,
+            writeback=not args.write_through,
         )
     except FileNotFoundError as exc:
         return _emit(
@@ -229,8 +231,10 @@ def cmd_serve(args: argparse.Namespace) -> int:
             encrypt_pages=args.encrypt_kv,
             session_dir=args.session_dir,
             max_sessions=args.max_sessions,
+            kv_store_dir=args.kv_store_dir,
             use_cpp_ops=not args.no_cpp_ops,
             ram_budget_gb=args.ram_budget_gb,
+            writeback=not args.write_through,
         )
     except FileNotFoundError as exc:
         return _emit(
@@ -311,6 +315,8 @@ def main(argv: list[str] | None = None) -> int:
     p_gen.add_argument("--speculative", action="store_true", help="Enable lossless K=4 prompt-lookup speculative verify (greedy)")
     p_gen.add_argument("--encrypt-kv", action="store_true", help="AES-256-CTR encrypt KV pages on NVMe and crypto-shred key on exit")
     p_gen.add_argument("--session-dir", default=None, help="Directory for persistent NVMe KV sessions across restarts")
+    p_gen.add_argument("--kv-store-dir", default=None, help="Optional scratch directory for writable KV files (e.g. external NVMe to save internal SSD wear)")
+    p_gen.add_argument("--write-through", action="store_true", help="Disable write-back RAM spill gate and write every KV page immediately to NVMe")
     p_gen.add_argument("--session-id", default="default", help="Session ID for persistent KV prefix reuse")
     p_gen.add_argument("--no-cpp-ops", action="store_true", help="Disable C++20 MLX ops in GenericSSDKVCache (v0.3 Python fallback)")
     p_gen.add_argument("--ram-budget-gb", type=float, default=0.0, help="Explicit Metal RAM + KV pool budget in GiB (0 = auto)")
@@ -330,6 +336,8 @@ def main(argv: list[str] | None = None) -> int:
     p_srv.add_argument("--speculative", action="store_true", help="Enable lossless K=4 prompt-lookup speculative verify")
     p_srv.add_argument("--encrypt-kv", action="store_true", help="AES-256-CTR encrypt KV pages on NVMe and crypto-shred key on exit")
     p_srv.add_argument("--session-dir", default=None, help="Directory for persistent NVMe KV sessions across restarts")
+    p_srv.add_argument("--kv-store-dir", default=None, help="Optional scratch directory for writable KV files (e.g. external NVMe to save internal SSD wear)")
+    p_srv.add_argument("--write-through", action="store_true", help="Disable write-back RAM spill gate and write every KV page immediately to NVMe")
     p_srv.add_argument("--max-sessions", type=int, default=4, help="Max concurrent in-RAM NVMe KV sessions before LRU disk swap")
     p_srv.add_argument("--no-cpp-ops", action="store_true", help="Disable C++20 MLX ops in GenericSSDKVCache (v0.3 Python fallback)")
     p_srv.add_argument("--ram-budget-gb", type=float, default=0.0, help="Explicit Metal RAM + KV pool budget in GiB (0 = auto)")
