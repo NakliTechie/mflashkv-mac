@@ -79,3 +79,13 @@ Measured on `Apple M4 Pro` (24 GB RAM, macOS 26.7.3, internal NVMe) via `bench/s
 | Heavy (`128×4 KiB` KV + `4×1 MiB` expert) | `MTLIOCommandQueue` | 2.20 / 6.78 | 0.48 / 1.36 | 2.20 / 6.79 | 1,916 |
 
 **Decision:** Threaded `pread(F_NOCACHE)` into `MTLBuffer(storageModeShared)` beats `MTLIOCommandQueue` on every mixed-load profile and eliminates the 2.2–6.8 ms P99 tail spikes on 4 KiB random bursts, keeping a typical 64-page KV + 2-expert miss burst (1.20 ms P50 / 1.36 ms P99) within the 3-layer GDN compute window (~1.1–1.8 ms on a 16 GB Apple Silicon Mac).
+
+## Batches F–J Extensions (Verified on M4 Max 64 GB & DGX Spark)
+
+- **Write-back RAM-headroom spill gate (default):** `MFlashIOEngine(writeback=True)` retains dirty KV pages in the bounded RAM LRU pool with `0 MB` NAND writes until eviction or explicit `flush()` / `save_session_index()`. Measured on M4 Max (`Llama-3.2-3B` 8K, 512 MB cap): `968.35 tok/s` prefill (+30%), `33.77 tok/s` decode (+31%), `0.0 MB` written vs. `448.88 MB` write-through. `--kv-store-dir` routes writable KV scratch/session files to external NVMe.
+- **Hardware Metal TMU `BC5_RGSnorm` 4-bit KV (`--kv-dtype bc5`):** 2.0× smaller KV pages than FP8 (`896.44 MB` vs `1,792.88 MB` at 32K, `1,792.44 MB` vs `3,584.88 MB` at 64K) with Split-K Flash-Decoding (`1.58×–2.02×` faster than unfused BC5 SDPA, `max_err=0.00049`).
+- **PhaseAttn v2.0 MLX GPU KV cache (`--kv-dtype phase2` / `phase1.5`):** Pre-RoPE gauge unwind + `RH_dim` + spherical lattice VQ (`VQ4D-256` / `E8-256`) preserving 4 sink + 16 recent BF16 tokens. Achieves `7.40×` (`phase2`) to `9.56×` (`phase1.5`) compression vs. BF16 and outperforms 4-bit BC5 on real non-synthetic document top-1 agreement (`82.03%` vs `67.19%` on `Qwen3-0.6B-4bit`).
+- **Zipfian Hot-Row LRU cache for 16-head PLE (`ple_hot_cache_mb=64.0`):** Bit-exact raw-byte LRU cache in `SSDNGramEmbedding` achieving `61.48%` hit rate (`2.02×` speedup) on Zipfian test streams and `47.97%` hit rate (`52.25 tok/s` decode) on live `Qwen4-35B-A3B`.
+- **Batched multi-stream decode (`BatchedSSDKVCache`) & APFS CoW session fork (`POST /v1/sessions/fork`):** `2.02×` aggregate decode on `Qwen3-8B` (`B=4`) and `17.5×–18.8×` faster TTFT via APFS `clonefile`.
+- **Optional PreCog-kv ANE sidecar (`--ane-sidecar`):** Lock-free 4 KiB `PrecogSeqlockPage` reader (`mflashkv/ane_sidecar.py`), strictly ephemeral per-turn and isolated from exact `--session-dir` NVMe checkpoints.
+- **Linux unified-memory backend (`native/mflashkv_io_linux.cpp`):** Portable `pread` + `POSIX_FADV_DONTNEED` + optional `io_uring` + zero-dependency FIPS-197 AES-256-CTR, verified on NVIDIA DGX Spark (`1,070 MiB/s` at `QD=4`).
