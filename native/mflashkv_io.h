@@ -165,6 +165,22 @@ int mflashkv_bc5_tmu_unpack_kv(
     uint16_t* out_k_bf16,
     uint16_t* out_v_bf16
 );
+// Fused S==1 GQA/MHA decode-attention directly over hardware TMU BC5_RGSnorm texture (0 intermediate BF16 KV buffer).
+int mflashkv_bc5_tmu_sdpa_decode(
+    const uint16_t* q_bf16,
+    const uint8_t* in_pages,
+    const float* scales,
+    const uint16_t* tail_k_bf16,
+    const uint16_t* tail_v_bf16,
+    uint32_t n_pages,
+    uint32_t n_tail,
+    uint32_t n_q_heads,
+    uint32_t n_kv_heads,
+    uint32_t head_dim,
+    uint32_t page_bytes,
+    float sm_scale,
+    uint16_t* out_bf16
+);
 
 #ifdef __cplusplus
 }

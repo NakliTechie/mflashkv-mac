@@ -164,6 +164,11 @@ def _load_library(lib_path: Path | None = None) -> ctypes.CDLL:
     if hasattr(lib, "mflashkv_bc5_tmu_unpack_kv"):
         lib.mflashkv_bc5_tmu_unpack_kv.argtypes = [vp, vp, u32, u32, u32, u32, vp, vp]
         lib.mflashkv_bc5_tmu_unpack_kv.restype = ctypes.c_int
+    if hasattr(lib, "mflashkv_bc5_tmu_sdpa_decode"):
+        lib.mflashkv_bc5_tmu_sdpa_decode.argtypes = [
+            vp, vp, vp, vp, vp, u32, u32, u32, u32, u32, u32, ctypes.c_float, vp
+        ]
+        lib.mflashkv_bc5_tmu_sdpa_decode.restype = ctypes.c_int
 
     return lib
 
@@ -423,6 +428,81 @@ class MFlashIOEngine:
             pass
         return "nominal"
 
+    @staticmethod
+    def probe_storage_tier(target_dir: str | Path) -> dict[str, object]:
+        """Fast (~15 ms) 4 KiB F_NOCACHE random-read probe + OS solid-state check.
+
+        Classifies backing storage as 'nvme_ssd', 'usb_ssd', or 'hdd_or_slow' so users
+        get an immediate warning if --model or --session-dir is placed on a rotational HDD.
+        """
+        import fcntl
+        import os
+        import subprocess
+        import sys
+        import tempfile
+        import time
+
+        probe_dir = Path(target_dir)
+        while not probe_dir.exists() and probe_dir != probe_dir.parent:
+            probe_dir = probe_dir.parent
+        solid_state: bool | None = None
+        if sys.platform == "darwin":
+            try:
+                out = subprocess.run(
+                    ["diskutil", "info", str(probe_dir)],
+                    capture_output=True,
+                    text=True,
+                    timeout=2.0,
+                ).stdout
+                for line in out.splitlines():
+                    if "Solid State:" in line:
+                        solid_state = "Yes" in line
+                        break
+            except Exception:
+                pass
+
+        iops = 0.0
+        try:
+            with tempfile.NamedTemporaryFile(dir=probe_dir, prefix=".mlx_nvme_probe_", delete=True) as tf:
+                tf.write(b"\x5a" * (4096 * 64))
+                tf.flush()
+                os.fsync(tf.fileno())
+                fd = os.open(tf.name, os.O_RDONLY)
+                try:
+                    f_nocache = getattr(fcntl, "F_NOCACHE", 48)
+                    if sys.platform == "darwin":
+                        fcntl.fcntl(fd, f_nocache, 1)
+                    n_reads = 64
+                    t0 = time.perf_counter()
+                    for i in range(n_reads):
+                        os.pread(fd, 4096, ((i * 19) % 64) * 4096)
+                    dt = max(time.perf_counter() - t0, 1e-6)
+                    iops = n_reads / dt
+                finally:
+                    os.close(fd)
+        except Exception:
+            pass
+
+        if solid_state is False or (iops > 0.0 and iops < 500.0):
+            tier = "hdd_or_slow"
+            warning = (
+                f"Backing path {probe_dir} appears to be a slow/rotational drive "
+                f"(solid_state={solid_state}, ~{iops:.0f} 4K IOPS). Move models/sessions to internal APFS NVMe."
+            )
+        elif iops >= 5000.0 or solid_state is True:
+            tier = "nvme_ssd"
+            warning = None
+        else:
+            tier = "usb_ssd"
+            warning = None
+        return {
+            "path": str(probe_dir),
+            "tier": tier,
+            "solid_state": solid_state,
+            "rand4k_iops": round(iops, 1),
+            "warning": warning,
+        }
+
     @property
     def has_evictions(self) -> bool:
         return bool(self._lib.mflashkv_eviction_count(self._handle) > 0)
@@ -484,6 +564,48 @@ class MFlashIOEngine:
         if rc != 0:
             raise RuntimeError(f"mflashkv_bc5_tmu_unpack_kv failed rc={rc}")
         return out_k, out_v
+
+    def bc5_tmu_sdpa_decode(
+        self,
+        q_bf16_u16: np.ndarray,
+        raw_pages: np.ndarray,
+        scales: np.ndarray,
+        n_pages: int,
+        n_q_heads: int,
+        n_kv_heads: int,
+        head_dim: int,
+        sm_scale: float,
+        tail_k_u16: np.ndarray | None = None,
+        tail_v_u16: np.ndarray | None = None,
+    ) -> np.ndarray:
+        """Fused S==1 GQA/MHA decode-attention directly over hardware Metal TMU BC5_RGSnorm texture."""
+        if not hasattr(self._lib, "mflashkv_bc5_tmu_sdpa_decode"):
+            raise RuntimeError("Fused BC5 TMU SDPA requires macOS Metal libmflashkv_io.dylib.")
+        q_c = np.ascontiguousarray(q_bf16_u16, dtype=np.uint16)
+        raw_c = np.ascontiguousarray(raw_pages, dtype=np.uint8) if n_pages > 0 else np.empty(0, dtype=np.uint8)
+        sc_c = np.ascontiguousarray(scales, dtype=np.float32) if n_pages > 0 else np.empty(0, dtype=np.float32)
+        n_tail = int(tail_k_u16.shape[0]) if tail_k_u16 is not None else 0
+        tk_c = np.ascontiguousarray(tail_k_u16, dtype=np.uint16) if n_tail > 0 else None
+        tv_c = np.ascontiguousarray(tail_v_u16, dtype=np.uint16) if n_tail > 0 else None
+        out = np.empty((n_q_heads, head_dim), dtype=np.uint16)
+        rc = self._lib.mflashkv_bc5_tmu_sdpa_decode(
+            q_c.ctypes.data,
+            raw_c.ctypes.data if n_pages > 0 else 0,
+            sc_c.ctypes.data if n_pages > 0 else 0,
+            tk_c.ctypes.data if tk_c is not None else 0,
+            tv_c.ctypes.data if tv_c is not None else 0,
+            int(n_pages),
+            int(n_tail),
+            int(n_q_heads),
+            int(n_kv_heads),
+            int(head_dim),
+            int(self.page_bytes),
+            float(sm_scale),
+            out.ctypes.data,
+        )
+        if rc != 0:
+            raise RuntimeError(f"mflashkv_bc5_tmu_sdpa_decode failed rc={rc}")
+        return out
 
     def save_session_index(self, index_path: str | Path) -> None:
         rc = self._lib.mflashkv_save_session_index(

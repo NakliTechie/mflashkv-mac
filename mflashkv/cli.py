@@ -46,6 +46,7 @@ def cmd_status(args: argparse.Namespace) -> int:
     dylib_path = _default_lib_path()
     bench_bin = REPO_ROOT / "build" / "ssd_microbench"
     thermal = MFlashIOEngine.thermal_state(dylib_path) if dylib_path.exists() else "unknown"
+    storage = MFlashIOEngine.probe_storage_tier(model_root if model_root.exists() else Path.cwd())
 
     model_shards = sorted(model_dir.glob("model-*.safetensors")) if model_dir.exists() else []
     missing = []
@@ -62,6 +63,7 @@ def cmd_status(args: argparse.Namespace) -> int:
         "summary": "Ready" if verdict == "OK" else f"Missing: {', '.join(missing)}",
         "io_backend": "pread(O_RDONLY+F_NOCACHE) -> MTLBuffer(storageModeShared)",
         "thermal_state": thermal,
+        "storage_tier": storage,
         "wired_cap_mb": 11264,
         "native_dylib": str(dylib_path),
         "native_dylib_exists": dylib_path.exists(),

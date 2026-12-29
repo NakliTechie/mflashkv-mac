@@ -36,7 +36,7 @@ from typing import Any, Iterator
 import mlx.core as mx
 import numpy as np
 
-from mflashkv.generic_kv import GenericSSDKVCache, attach_quest_hooks, make_ssd_prompt_cache
+from mflashkv.generic_kv import BatchedSSDKVCache, GenericSSDKVCache, attach_quest_hooks, make_ssd_prompt_cache
 from mflashkv.io_engine import MFlashIOEngine
 from mflashkv.runtime import MFlashKVSession, load_mflashkv_model
 from mflashkv.speculative import NgramDraftProposer, SpeculativeDecoder
@@ -182,6 +182,9 @@ class MFlashRunner:
             self._session_dir.mkdir(parents=True, exist_ok=True)
             self._owns_tmp = False
             self._work_dir = self._session_dir
+            st_probe = MFlashIOEngine.probe_storage_tier(self._session_dir)
+            if st_probe.get("warning"):
+                _LOG.warning("%s", st_probe["warning"])
         else:
             self._owns_tmp = kv_store_dir is None
             self._work_dir = (
@@ -1019,6 +1022,118 @@ class MFlashRunner:
             if stats is not None:
                 final_stats = stats
         return "".join(chunks), final_stats
+
+    def batch_generate(
+        self,
+        prompts: list[str],
+        max_tokens: int = 32,
+        temperature: float = 0.0,
+        session_ids: list[str] | None = None,
+    ) -> list[tuple[str, dict[str, Any]]]:
+        """Decode B concurrent generic mlx-lm sessions in one batched forward pass.
+
+        Amortizes dense model weight reads across all B streams while each stream
+        persists its own NVMe-backed GenericSSDKVCache.
+        """
+        if self.is_qwen4:
+            raise ValueError("batch_generate is currently supported for generic mlx-lm models.")
+        B = len(prompts)
+        if B == 0:
+            return []
+        if B == 1:
+            sid = session_ids[0] if session_ids else "default"
+            return [self.generate(prompts[0], max_tokens=max_tokens, temperature=temperature, session_id=sid)]
+
+        sids = [
+            _validate_sid(session_ids[i] if (session_ids and i < len(session_ids)) else f"batch_{i}")
+            for i in range(B)
+        ]
+        with self._lock:
+            mx.reset_peak_memory()
+            t0 = time.perf_counter()
+            slots: list[_SessionSlot] = []
+            prompt_ids_list: list[list[int]] = []
+            first_toks: list[int] = []
+            for i, (prompt, sid) in enumerate(zip(prompts, sids)):
+                pids = self._encode(prompt)
+                prompt_ids_list.append(pids)
+                if sid in self._sessions:
+                    self.reset_session(sid)
+                kv_path = (
+                    self._session_paths(sid)[0]
+                    if self._session_dir is not None
+                    else self._work_dir / f"batch_{sid}_{uuid.uuid4().hex[:8]}.kv"
+                )
+                caches, eng = make_ssd_prompt_cache(
+                    self.model,
+                    kv_store_path=kv_path,
+                    cache_capacity_mb=max(64, self.kv_cache_mb // B),
+                    kv_dtype=self.kv_dtype,
+                    encrypt_pages=self.encrypt_pages,
+                    use_cpp_ops=self.use_cpp_ops,
+                    enable_quest_hooks=False,
+                )
+                slot = _SessionSlot(
+                    session_id=sid,
+                    backend=_GenericBackendState(caches=caches, engine=eng),
+                    tokens=list(pids),
+                    kv_path=kv_path,
+                )
+                self._sessions[sid] = slot
+                slots.append(slot)
+                ids_arr = mx.array([pids], dtype=mx.int32)
+                logits = None
+                for s0 in range(0, len(pids), self.prefill_chunk):
+                    logits = self.model(ids_arr[:, s0 : s0 + self.prefill_chunk], cache=caches)
+                    mx.eval(logits)
+                assert logits is not None
+                first_toks.append(_sample_next_token(logits[0, -1], temperature))
+
+            t_pre = time.perf_counter() - t0
+            n_layers = len(slots[0].backend.caches)  # type: ignore[union-attr]
+            batched_caches = [
+                BatchedSSDKVCache([s.backend.caches[l] for s in slots])  # type: ignore[union-attr]
+                for l in range(n_layers)
+            ]
+            gen_seqs = [[ft] for ft in first_toks]
+            done = [ft in self.eos_ids for ft in first_toks]
+            t_dec0 = time.perf_counter()
+            for _ in range(max(0, max_tokens - 1)):
+                if all(done):
+                    break
+                step_ids = mx.array([[seq[-1]] for seq in gen_seqs], dtype=mx.int32)
+                logits = self.model(step_ids, cache=batched_caches)
+                mx.eval(logits)
+                for b in range(B):
+                    if not done[b]:
+                        nt = _sample_next_token(logits[b, -1], temperature)
+                        gen_seqs[b].append(nt)
+                        if nt in self.eos_ids:
+                            done[b] = True
+            t_dec = time.perf_counter() - t_dec0
+            peak_mb = round(mx.get_peak_memory() / (1024 * 1024), 1)
+            total_dec_toks = sum(max(0, len(s) - 1) for s in gen_seqs)
+            agg_dec_tps = round(total_dec_toks / max(t_dec, 1e-6), 2) if total_dec_toks > 0 else 0.0
+
+            results: list[tuple[str, dict[str, Any]]] = []
+            for b in range(B):
+                slots[b].tokens = prompt_ids_list[b] + gen_seqs[b][:-1]
+                text = self.tokenizer.decode(gen_seqs[b])
+                results.append(
+                    (
+                        text,
+                        {
+                            "session_id": sids[b],
+                            "batch_size": B,
+                            "prompt_tokens": len(prompt_ids_list[b]),
+                            "completion_tokens": len(gen_seqs[b]),
+                            "batch_prefill_s": round(t_pre, 3),
+                            "aggregate_decode_tok_s": agg_dec_tps,
+                            "peak_gpu_mb": peak_mb,
+                        },
+                    )
+                )
+            return results
 
 
 def make_openai_server(

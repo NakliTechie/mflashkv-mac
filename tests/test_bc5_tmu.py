@@ -119,12 +119,82 @@ def test_bc5_tmu_llama_e2e_and_2x_smaller_store(tmp_path: Path) -> dict:
     }
 
 
+def test_fused_splitk_bc5_sdpa_and_storage_and_batch(tmp_path: Path) -> dict:
+    """Verify Batch I1 (storage probe), I2 (Split-K fused BC5 SDPA), and I3 (B=4 BatchedSSDKVCache)."""
+    import math
+    from mflashkv.server import MFlashRunner
+
+    # I1: Storage-tier auto-audit
+    st = MFlashIOEngine.probe_storage_tier(tmp_path)
+    assert st["tier"] in ("nvme_ssd", "usb_ssd", "hdd_or_slow") and st["rand4k_iops"] > 0
+
+    # I2: Split-K fused Metal TMU BC5 SDPA decode parity vs unfused BC5 + MLX SDPA
+    mx.random.seed(42)
+    n_pages, n_q_heads, n_kv_heads, head_dim = 128, 16, 4, 64
+    sm_scale = 1.0 / math.sqrt(head_dim)
+    q = mx.random.normal((1, n_q_heads, 1, head_dim), dtype=mx.bfloat16)
+    k = mx.random.normal((n_pages * 4, n_kv_heads, head_dim), dtype=mx.bfloat16)
+    v = mx.random.normal((n_pages * 4, n_kv_heads, head_dim), dtype=mx.bfloat16)
+    tk = mx.random.normal((2, n_kv_heads, head_dim), dtype=mx.bfloat16)
+    tv = mx.random.normal((2, n_kv_heads, head_dim), dtype=mx.bfloat16)
+    mx.eval(q, k, v, tk, tv)
+    with MFlashIOEngine(tmp_path / "sdpa.kv", 1, 4096, 128, io_threads=4) as eng:
+        raw, scales = eng.bc5_pack_kv(
+            np.array(k.view(mx.uint16), dtype=np.uint16),
+            np.array(v.view(mx.uint16), dtype=np.uint16),
+            n_pages, n_kv_heads, head_dim,
+        )
+        ku, vu = eng.bc5_tmu_unpack_kv(raw, scales, n_pages, n_kv_heads, head_dim)
+        ka = mx.concatenate([mx.array(ku).view(mx.bfloat16)[None], tk.transpose(1, 0, 2)[None]], axis=2)
+        va = mx.concatenate([mx.array(vu).view(mx.bfloat16)[None], tv.transpose(1, 0, 2)[None]], axis=2)
+        ref = mx.fast.scaled_dot_product_attention(q, ka, va, scale=sm_scale)
+        mx.eval(ref)
+        fused_u16 = eng.bc5_tmu_sdpa_decode(
+            np.array(q[0, :, 0, :].view(mx.uint16), dtype=np.uint16),
+            raw, scales, n_pages, n_q_heads, n_kv_heads, head_dim, sm_scale,
+            np.array(tk.view(mx.uint16), dtype=np.uint16),
+            np.array(tv.view(mx.uint16), dtype=np.uint16),
+        )
+        fused = mx.array(fused_u16).view(mx.bfloat16)[None, :, None, :]
+        mx.eval(fused)
+        sdpa_err = float(mx.max(mx.abs(fused.astype(mx.float32) - ref.astype(mx.float32))).item())
+        assert sdpa_err < 1e-2, f"Fused BC5 SDPA error too high: {sdpa_err}"
+
+    # I3: B=4 BatchedSSDKVCache exact greedy parity vs sequential B=1
+    args = llama.ModelArgs(
+        model_type="llama", hidden_size=128, num_hidden_layers=2, intermediate_size=256,
+        num_attention_heads=4, num_key_value_heads=2, head_dim=32, rms_norm_eps=1e-6,
+        vocab_size=256, tie_word_embeddings=False,
+    )
+    mx.random.seed(19)
+    model = llama.Model(args)
+    mx.eval(model.parameters())
+
+    class _Tok:
+        eos_token_id = 2
+        def encode(self, s: str) -> list[int]:
+            return [5 + (ord(c) % 200) for c in s] or [5]
+        def decode(self, ids: list[int]) -> str:
+            return "".join(chr(65 + (i % 26)) for i in ids)
+
+    prompts = ["alpha prompt one", "beta prompt number two", "gamma three", "delta fourth prompt here"]
+    runner = MFlashRunner.from_loaded(model, _Tok(), model_name="batch-test", kv_dtype="bf16", work_dir=tmp_path / "bwork", eos_ids={2})
+    try:
+        seq_outs = [runner.generate(p, max_tokens=6, temperature=0.0, reuse_session=False)[0] for p in prompts]
+        bat_outs = [t for t, _ in runner.batch_generate(prompts, max_tokens=6, temperature=0.0)]
+        assert bat_outs == seq_outs, f"Batched decode mismatch: {bat_outs} vs {seq_outs}"
+    finally:
+        runner.close()
+    return {"storage_tier": st["tier"], "fused_sdpa_max_err": round(sdpa_err, 5), "batch_b4_exact_parity": True}
+
+
 if __name__ == "__main__":
     td = Path(tempfile.mkdtemp(prefix="mflashkv_bc5_"))
     try:
         out = {
             "roundtrip": test_bc5_tmu_hardware_roundtrip(td),
             "llama_e2e": test_bc5_tmu_llama_e2e_and_2x_smaller_store(td),
+            "batch_i_upgrades": test_fused_splitk_bc5_sdpa_and_storage_and_batch(td),
         }
         print(json.dumps(out, indent=2))
     finally:

@@ -467,3 +467,56 @@ def make_ssd_prompt_cache(
     if enable_quest_hooks:
         attach_quest_hooks(model, caches)
     return caches, engine
+
+
+class BatchedSSDKVCache:
+    """Drop-in B-stream wrapper over B per-session GenericSSDKVCache instances.
+
+    Allows unmodified mlx-lm models to decode B concurrent sessions in a single
+    batched forward pass (amortizing 100% of dense weight reads across all B streams)
+    while each stream maintains its own NVMe-backed KV cache.
+    """
+
+    def __init__(self, stream_caches: list[GenericSSDKVCache]) -> None:
+        if not stream_caches:
+            raise ValueError("BatchedSSDKVCache requires at least 1 stream cache.")
+        self.caches = stream_caches
+        self.batch_size = len(stream_caches)
+
+    @property
+    def offset(self) -> mx.array:
+        return mx.array([c.offset for c in self.caches], dtype=mx.int32)
+
+    def make_mask(self, N: int = 1, return_array: bool = False, **kwargs: Any) -> Any:
+        # Left-pad mask when streams have unequal offsets; None when equal and N == 1
+        offs = [c.offset for c in self.caches]
+        max_off = max(offs)
+        if N == 1 and all(o == max_off for o in offs):
+            return None
+        total = max_off + N
+        if N == 1:
+            pos = mx.arange(total)[None, :]
+            lens = mx.array([o + 1 for o in offs])[:, None]
+            return (pos < lens)[:, None, None, :]
+        return create_attention_mask(N=N, offset=max_off, **kwargs)
+
+    def update_and_fetch(self, keys: mx.array, values: mx.array) -> tuple[mx.array, mx.array]:
+        # keys, values: [B, n_kv_heads, S, head_dim]
+        ks, vs = [], []
+        max_t = 0
+        for b, c in enumerate(self.caches):
+            kb, vb = c.update_and_fetch(keys[b : b + 1], values[b : b + 1])
+            ks.append(kb)
+            vs.append(vb)
+            t_b = int(kb.shape[2])
+            if t_b > max_t:
+                max_t = t_b
+        padded_k, padded_v = [], []
+        for kb, vb in zip(ks, vs):
+            pad = max_t - int(kb.shape[2])
+            if pad > 0:
+                kb = mx.pad(kb, [(0, 0), (0, 0), (0, pad), (0, 0)])
+                vb = mx.pad(vb, [(0, 0), (0, 0), (0, pad), (0, 0)])
+            padded_k.append(kb)
+            padded_v.append(vb)
+        return mx.concatenate(padded_k, axis=0), mx.concatenate(padded_v, axis=0)
