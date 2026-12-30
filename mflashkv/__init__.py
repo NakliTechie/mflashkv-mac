@@ -9,7 +9,7 @@ from mflashkv.io_engine import BlockIndexEntry, MFlashIOEngine, MFlashStats
 try:
     __version__ = _pkg_version("mlx-nvme")
 except PackageNotFoundError:
-    __version__ = "0.4.1"
+    __version__ = "0.5.0"
 
 __all__ = [
     "BlockIndexEntry",

@@ -11,7 +11,7 @@ Run `Llama-3.2-3B`, `Qwen3-8B`, `Gemma`, `Mistral`, and `Qwen4-35B-A3B` at **64K
 **Prebuilt macOS Apple Silicon wheel (Python 3.12, no Xcode required):**
 
 ```bash
-uv pip install "git+https://github.com/ml-explore/mlx-lm.git" https://github.com/NakliTechie/mlx-nvme/releases/download/v0.4.1/mlx_nvme-0.4.1-cp312-cp312-macosx_14_0_arm64.whl
+uv pip install "git+https://github.com/ml-explore/mlx-lm.git" https://github.com/NakliTechie/mlx-nvme/releases/download/v0.5.0/mlx_nvme-0.5.0-cp312-cp312-macosx_14_0_arm64.whl
 ```
 
 **Or build from source** (macOS Apple Silicon with Xcode CLT, or Linux with `g++` + optional `liburing-dev`):

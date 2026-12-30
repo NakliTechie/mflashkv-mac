@@ -2,6 +2,21 @@
 
 All notable changes to `mlx-nvme` are documented in this file.
 
+## [0.5.0] — 2026-12-30
+
+### Added
+- **Write-back RAM-headroom spill gate & `--kv-store-dir` (Batch J #1):** `MFlashIOEngine(writeback=True)` retains dirty KV pages in the bounded RAM LRU pool with `0.0 MB` SSD writes until eviction or explicit `flush()` / `save_session_index()`. Measured on M4 Max Studio (`Llama-3.2-3B` 8K, 512 MB cap): `968.35 tok/s` prefill (+30%), `33.77 tok/s` decode (+31%), `0.0 MB` written vs. `448.88 MB` write-through. Added `--kv-store-dir` (external NVMe routing) and `--write-through` CLI flags.
+- **Hardware Metal TMU `BC5_RGSnorm` 4-bit KV cache & Split-K fused decode (Batch I):** `--kv-dtype bc5` (`native/mflashkv_bc5_tmu.mm`, `tests/test_bc5_tmu.py`) halves KV page size vs. FP8 (`896.44 MB` vs. `1,792.88 MB` at 32K, `1,792.44 MB` vs. `3,584.88 MB` at 64K) and speeds 32K prefill by `+33%` (`214.02` vs. `160.74 tok/s`). Split-K Flash-Decoding (`bc5_tmu_sdpa_splitk` + `bc5_tmu_sdpa_reduce`) runs `1.58×–2.02×` faster than unfused BC5 SDPA (`max_err=0.00049`).
+- **Pure-MLX GPU `PhaseAttn v2.0` KV cache (`--kv-dtype phase2` / `phase1.5`, Batch J #2):** `mflashkv/phase_attn.py` implements Pre-RoPE gauge unwind + `RH_dim` + spherical lattice VQ (`VQ4D-256` / `E8-256`) preserving 4 sink + 16 recent BF16 tokens. Delivers `7.40×` (`phase2`, `1,067.24 tok/s` 8K prefill on M4 Max) to `9.56×` (`phase1.5`) KV compression vs. BF16 and outperforms 4-bit BC5 on real non-synthetic document top-1 agreement (`82.03%` vs. `67.19%` on `Qwen3-0.6B-4bit`).
+- **Zipfian Hot-Row LRU cache for 16-head PLE streamer (Batch J #3):** Bounded per-head raw-byte LRU cache (`ple_hot_cache_mb=64.0`) in `mflashkv/ple_ssd.py` achieves `61.48%` hit rate (`2.02×` speedup, bit-exact) on Zipfian test streams and `47.97%` hit rate (`52.25 tok/s` decode) on live `Qwen4-35B-A3B`.
+- **`BatchedSSDKVCache` multi-stream decode & storage-tier probe (Batch I):** `MFlashRunner.batch_generate` decodes `B=4` concurrent NVMe-backed streams in one batched forward pass (`2.02×` aggregate decode on `Qwen3-8B`, `1.17×` on `Llama-3.2-3B`, exact greedy parity); added `MFlashIOEngine.probe_storage_tier()`.
+- **Optional PreCog-kv ANE sidecar reader (Batch J #4):** Zero-dependency lock-free 4 KiB `PrecogSeqlockPage` reader (`mflashkv/ane_sidecar.py`) wired via `--ane-sidecar` (ephemeral per-turn routing, isolated from exact `--session-dir` NVMe checkpoints).
+- `tests/test_batch_j.py` covering write-back spill gate, PhaseAttn MLX GPU cache, PLE hot-row LRU, and ANE seqlock ABI.
+
+### Changed
+- Defaulted `MFlashRunner` to write-back mode (`writeback=True`); pass `--write-through` to restore immediate NVMe writes on every page fill.
+- Updated `README.md`, `docs/spec.md`, and `manifest.json` with Batch I and Batch J M4 Max Studio results, CLI flags, and upstream credits.
+
 ## [0.4.1] — 2026-12-29
 
 ### Added
