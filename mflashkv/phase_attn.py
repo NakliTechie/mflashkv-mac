@@ -133,7 +133,13 @@ def _vq_unpack_mlx(idx: mx.array, rms: mx.array, cb: mx.array, bd: int) -> mx.ar
 
 
 class PhaseAttnKVCache:
-    """Drop-in mlx-lm KV cache using PhaseAttn v2.0 2-bit / 1.5-bit GPU compression."""
+    """Drop-in mlx-lm KV cache using PhaseAttn v2.0 2-bit / 1.5-bit GPU compression.
+
+    During single-token decode (`S == 1`), when `fused_decode=True` (default),
+    uses the fused Metal Split-K kernel (`mflashkv/phase_attn_metal.py`) directly
+    on packed uint8 lattice indices with deferred Value unmixing — zero BF16
+    interior materialization and block-buffered packing (`pack_block_size=64`).
+    """
 
     def __init__(
         self,
@@ -144,6 +150,8 @@ class PhaseAttnKVCache:
         sink_tokens: int = 4,
         recent_window: int = 16,
         waterfill_alpha: float = 0.25,
+        pack_block_size: int = 64,
+        fused_decode: bool = True,
     ) -> None:
         self.layer_idx = layer_idx
         self.inv_freq = inv_freq.astype(mx.float32)
@@ -152,6 +160,8 @@ class PhaseAttnKVCache:
         self.sink_tokens = int(sink_tokens)
         self.recent_window = int(recent_window)
         self.waterfill_alpha = float(waterfill_alpha)
+        self.pack_block_size = int(max(1, pack_block_size))
+        self.fused_decode = bool(fused_decode)
 
         if preset == "phase2":
             self._k_cb, self._k_cn2, self._k_bd = _get_codebook_mlx("vq4d_256")
@@ -181,10 +191,17 @@ class PhaseAttnKVCache:
         self._v_idx_chunks: list[mx.array] = []
         self._v_rms_chunks: list[mx.array] = []
 
-        # Cached decoded interior for fast decode steps (invalidated only when new interior chunk is packed)
+        # Contiguous packed view (rebuilt only when a new block spills)
+        self._k_idx_flat: mx.array | None = None
+        self._k_rms_flat: mx.array | None = None
+        self._v_idx_flat: mx.array | None = None
+        self._v_rms_flat: mx.array | None = None
+
+        # Cached decoded interior (used only on multi-token prefill or unfused fallback)
         self._decoded_k: mx.array | None = None
         self._decoded_v: mx.array | None = None
         self._packed_tokens: int = 0
+        self._fused_step_active: bool = False
 
     def _pack_interior(self, k_mid: mx.array, v_mid: mx.array, start_pos: int) -> None:
         T = int(k_mid.shape[2])
@@ -222,8 +239,36 @@ class PhaseAttnKVCache:
         self._v_idx_chunks.append(v_idx)
         self._v_rms_chunks.append(v_rms)
         self._packed_tokens += T
+        self._k_idx_flat = None
+        self._k_rms_flat = None
+        self._v_idx_flat = None
+        self._v_rms_flat = None
         self._decoded_k = None
         self._decoded_v = None
+
+    def _ensure_packed_flat(self) -> tuple[mx.array, mx.array, mx.array, mx.array]:
+        if self._k_idx_flat is None:
+            self._k_idx_flat = (
+                mx.concatenate(self._k_idx_chunks, axis=2)
+                if len(self._k_idx_chunks) > 1
+                else self._k_idx_chunks[0]
+            )
+            self._k_rms_flat = (
+                mx.concatenate(self._k_rms_chunks, axis=2)
+                if len(self._k_rms_chunks) > 1
+                else self._k_rms_chunks[0]
+            )
+            self._v_idx_flat = (
+                mx.concatenate(self._v_idx_chunks, axis=2)
+                if len(self._v_idx_chunks) > 1
+                else self._v_idx_chunks[0]
+            )
+            self._v_rms_flat = (
+                mx.concatenate(self._v_rms_chunks, axis=2)
+                if len(self._v_rms_chunks) > 1
+                else self._v_rms_chunks[0]
+            )
+        return self._k_idx_flat, self._k_rms_flat, self._v_idx_flat, self._v_rms_flat
 
     def _get_decoded_interior(self) -> tuple[mx.array | None, mx.array | None]:
         if self._packed_tokens == 0:
@@ -231,11 +276,8 @@ class PhaseAttnKVCache:
         if self._decoded_k is not None and self._decoded_v is not None:
             return self._decoded_k, self._decoded_v
 
-        k_idx = mx.concatenate(self._k_idx_chunks, axis=2) if len(self._k_idx_chunks) > 1 else self._k_idx_chunks[0]
-        k_rms = mx.concatenate(self._k_rms_chunks, axis=2) if len(self._k_rms_chunks) > 1 else self._k_rms_chunks[0]
+        k_idx, k_rms, v_idx, v_rms = self._ensure_packed_flat()
         k_pos = mx.concatenate(self._k_pos_chunks, axis=0) if len(self._k_pos_chunks) > 1 else self._k_pos_chunks[0]
-        v_idx = mx.concatenate(self._v_idx_chunks, axis=2) if len(self._v_idx_chunks) > 1 else self._v_idx_chunks[0]
-        v_rms = mx.concatenate(self._v_rms_chunks, axis=2) if len(self._v_rms_chunks) > 1 else self._v_rms_chunks[0]
 
         hd = int(k_idx.shape[-1]) * self._k_bd
         rh = _make_rh_mlx(hd)
@@ -253,6 +295,55 @@ class PhaseAttnKVCache:
         self._decoded_k = k_post
         self._decoded_v = v_rec
         return k_post, v_rec
+
+    def fused_decode_sdpa(
+        self,
+        queries: mx.array,
+        k_exact: mx.array,
+        v_exact: mx.array,
+        scale: float,
+    ) -> mx.array:
+        """Run fused Metal Split-K decode attention directly over packed uint8 interior + exact sink/recent."""
+        from mflashkv.phase_attn_metal import (
+            get_rh_signs_mlx,
+            merge_exact_and_interior_sdpa,
+            phase_attn_splitk_interior_attention,
+        )
+
+        k_idx, k_rms, v_idx, v_rms = self._ensure_packed_flat()
+        hd = int(queries.shape[-1])
+        rh_mat = _make_rh_mlx(hd)
+        rh_signs = get_rh_signs_mlx(hd)
+
+        v_int_num, m_int, l_int = phase_attn_splitk_interior_attention(
+            q=queries,
+            k_idx=k_idx,
+            k_rms=k_rms,
+            v_idx=v_idx,
+            v_rms=v_rms,
+            cb_k=self._k_cb,
+            cb_v=self._v_cb,
+            mu_k=self._mu_k,
+            w_k=self._w_k,
+            mu_v=self._mu_v,
+            wo_norm=self.wo_norm,
+            rh_mat=rh_mat,
+            rh_signs=rh_signs,
+            inv_freq=self.inv_freq,
+            pos_start=self.sink_tokens,
+            scale=scale,
+            k_bd=self._k_bd,
+            v_bd=self._v_bd,
+        )
+        return merge_exact_and_interior_sdpa(
+            q=queries,
+            k_exact=k_exact,
+            v_exact=v_exact,
+            v_int_num=v_int_num,
+            m_int=m_int,
+            l_int=l_int,
+            scale=scale,
+        )
 
     def update_and_fetch(self, keys: mx.array, values: mx.array) -> tuple[mx.array, mx.array]:
         self._dtype = keys.dtype
@@ -274,6 +365,7 @@ class PhaseAttnKVCache:
             rem_v = rem_v[:, :, take:, :]
 
         # 2. Append remaining tokens to recent ring; spill overflow into packed PhaseAttn interior
+        # During S == 1 decode, buffer up to `recent_window + pack_block_size` before packing a block.
         if int(rem_k.shape[2]) > 0:
             if self._recent_k is None:
                 self._recent_k = rem_k
@@ -283,7 +375,12 @@ class PhaseAttnKVCache:
                 self._recent_v = mx.concatenate([self._recent_v, rem_v], axis=2)
 
             rec_len = int(self._recent_k.shape[2])
-            if rec_len > self.recent_window:
+            spill_threshold = (
+                self.recent_window + self.pack_block_size
+                if (new_t == 1 and self._packed_tokens > 0)
+                else self.recent_window
+            )
+            if rec_len > spill_threshold:
                 spill = rec_len - self.recent_window
                 spill_start = self.sink_tokens + self._packed_tokens
                 self._pack_interior(
@@ -296,7 +393,23 @@ class PhaseAttnKVCache:
 
         self.offset = cur_pos + new_t
 
-        # 3. Assemble full K, V for attention
+        # 3. Fused Metal Split-K decode path: return ONLY exact BF16 sink + recent (0 interior materialization!)
+        if (
+            new_t == 1
+            and self.fused_decode
+            and self._fused_step_active
+            and self._packed_tokens > 0
+            and int(keys.shape[0]) == 1
+        ):
+            self._decoded_k = None
+            self._decoded_v = None
+            parts_k = [p for p in (self._sink_k, self._recent_k) if p is not None]
+            parts_v = [p for p in (self._sink_v, self._recent_v) if p is not None]
+            if len(parts_k) == 1:
+                return parts_k[0], parts_v[0]
+            return mx.concatenate(parts_k, axis=2), mx.concatenate(parts_v, axis=2)
+
+        # 4. Prefill or unfused fallback: assemble full K, V for attention
         parts_k = []
         parts_v = []
         if self._sink_k is not None:
@@ -340,11 +453,57 @@ class PhaseAttnKVCache:
         }
 
 
+def install_phase_attn_sdpa_hook(model: Any, caches: list[PhaseAttnKVCache]) -> None:
+    """Install idempotent SDPA hook so mlx-lm models run fused Metal Split-K PhaseAttn decode."""
+    import sys
+    import mlx_lm.layers.attention as _attn_mod
+
+    orig = getattr(_attn_mod, "_mflashkv_orig_sdpa", _attn_mod.scaled_dot_product_attention)
+    _attn_mod._mflashkv_orig_sdpa = orig
+
+    def _phase_sdpa(
+        queries: mx.array,
+        keys: mx.array,
+        values: mx.array,
+        cache: Any,
+        scale: float,
+        mask: Any,
+        sinks: Any = None,
+    ) -> mx.array:
+        if (
+            isinstance(cache, PhaseAttnKVCache)
+            and cache.fused_decode
+            and cache._fused_step_active
+            and cache._packed_tokens > 0
+            and int(queries.shape[0]) == 1
+            and int(queries.shape[2]) == 1
+            and sinks is None
+        ):
+            return cache.fused_decode_sdpa(queries, keys, values, scale=scale)
+        return orig(queries, keys, values, cache=cache, scale=scale, mask=mask, sinks=sinks)
+
+    _attn_mod.scaled_dot_product_attention = _phase_sdpa
+    # Also patch every attention layer's defining module AND the model's module
+    patched_mods = {type(model).__module__}
+    layers = model.model.layers if hasattr(model, "model") else model.layers
+    for layer in layers:
+        attn = getattr(layer, "self_attn", None)
+        if attn is not None:
+            patched_mods.add(type(attn).__module__)
+    for mod_name in patched_mods:
+        mod = sys.modules.get(mod_name)
+        if mod is not None and hasattr(mod, "scaled_dot_product_attention"):
+            mod.scaled_dot_product_attention = _phase_sdpa
+    for c in caches:
+        c._fused_step_active = True
+
+
 def make_phase_attn_cache(
     model: Any,
     preset: str = "phase2",
     sink_tokens: int = 4,
     recent_window: int = 16,
+    fused_decode: bool = True,
 ) -> list[PhaseAttnKVCache]:
     """Create a per-layer list of PhaseAttnKVCache for any mlx-lm model."""
     args = getattr(model, "args", None)
@@ -387,6 +546,9 @@ def make_phase_attn_cache(
                 preset=preset,
                 sink_tokens=sink_tokens,
                 recent_window=recent_window,
+                fused_decode=fused_decode,
             )
         )
+    if fused_decode:
+        install_phase_attn_sdpa_hook(model, caches)
     return caches

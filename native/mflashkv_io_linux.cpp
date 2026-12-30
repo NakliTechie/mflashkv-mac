@@ -32,6 +32,14 @@
 #include <liburing.h>
 #endif
 
+#ifdef MFLASHKV_ENABLE_CUDA
+#include "backends/cuda_uma.hpp"
+#endif
+
+#ifdef MFLASHKV_ENABLE_ROCM
+#include "backends/rocm_uma.hpp"
+#endif
+
 static_assert(sizeof(MFlashBlockIndexEntry) == 128, "MFlashBlockIndexEntry must be 128 bytes");
 
 namespace {
@@ -391,6 +399,23 @@ MFlashKVEngine* mflashkv_create(const MFlashKVConfig* cfg) {
     }
 
     eng->pool_bytes = static_cast<size_t>(cfg->cache_capacity_pages) * cfg->page_bytes;
+#if defined(MFLASHKV_ENABLE_CUDA)
+    mflashkv::cuda_uma::UMAPagePool cuda_pool{};
+    if (mflashkv::cuda_uma::alloc_uma_pool(&cuda_pool, eng->pool_bytes) != 0 || !cuda_pool.ptr) {
+        ::close(eng->kv_fd);
+        delete eng;
+        return nullptr;
+    }
+    eng->pool_ptr = static_cast<uint8_t*>(cuda_pool.ptr);
+#elif defined(MFLASHKV_ENABLE_ROCM)
+    mflashkv::rocm_uma::UMAPagePool rocm_pool{};
+    if (mflashkv::rocm_uma::alloc_uma_pool(&rocm_pool, eng->pool_bytes) != 0 || !rocm_pool.ptr) {
+        ::close(eng->kv_fd);
+        delete eng;
+        return nullptr;
+    }
+    eng->pool_ptr = static_cast<uint8_t*>(rocm_pool.ptr);
+#else
     void* p = nullptr;
     if (::posix_memalign(&p, 4096, eng->pool_bytes) != 0 || !p) {
         ::close(eng->kv_fd);
@@ -398,6 +423,7 @@ MFlashKVEngine* mflashkv_create(const MFlashKVConfig* cfg) {
         return nullptr;
     }
     eng->pool_ptr = static_cast<uint8_t*>(p);
+#endif
     std::memset(eng->pool_ptr, 0, eng->pool_bytes);
 
     eng->slots.resize(cfg->cache_capacity_pages);
@@ -423,7 +449,17 @@ void mflashkv_destroy(MFlashKVEngine* eng) {
     }
     if (eng->kv_fd >= 0) ::close(eng->kv_fd);
     eng->aes_key.shred();
-    if (eng->pool_ptr) std::free(eng->pool_ptr);
+    if (eng->pool_ptr) {
+#if defined(MFLASHKV_ENABLE_CUDA)
+        mflashkv::cuda_uma::UMAPagePool cuda_pool{eng->pool_ptr, eng->pool_bytes, true};
+        mflashkv::cuda_uma::free_uma_pool(&cuda_pool);
+#elif defined(MFLASHKV_ENABLE_ROCM)
+        mflashkv::rocm_uma::UMAPagePool rocm_pool{eng->pool_ptr, nullptr, eng->pool_bytes, true};
+        mflashkv::rocm_uma::free_uma_pool(&rocm_pool);
+#else
+        std::free(eng->pool_ptr);
+#endif
+    }
     delete eng;
 }
 

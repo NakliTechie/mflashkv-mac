@@ -28,5 +28,5 @@ bash native/build_linux.sh --backend rocm [--uring]
 ## Status
 
 - **POSIX + FIPS-197 AES-256-CTR:** Live-verified on DGX Spark (`1,070 MiB/s`, `QD=4`).
-- **CUDA UMA (`native/backends/cuda_uma.hpp`):** Header & build scaffold ready; next step is compiling with `--backend cuda` on DGX Spark and wiring `cudaMallocManaged` slot allocation into `mflashkv_io_linux.cpp` + `mlx[cuda]`.
-- **ROCm/HIP UMA (`native/backends/rocm_uma.hpp`):** Header & build scaffold ready; hardware verification pending Strix Halo access.
+- **CUDA UMA (`native/backends/cuda_uma.hpp` wired into `native/mflashkv_io_linux.cpp`):** Live-built and verified on NVIDIA DGX Spark (`NVIDIA GB10`, CUDA 13.0) with `bash native/build_linux.sh --backend cuda`: `unified_memory_probe=true`, `16 MiB` `cudaMallocManaged` pool (`cudaMemoryTypeManaged`), bit-exact `2 MiB` FIPS-197 AES-256-CTR `put_pages` / `gather_copy_sync` (`12,531 MiB/s` cached gather).
+- **ROCm/HIP UMA (`native/backends/rocm_uma.hpp` wired into `native/mflashkv_io_linux.cpp`):** Header and build scaffold ready; hardware verification pending Strix Halo access.

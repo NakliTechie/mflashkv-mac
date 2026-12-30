@@ -92,6 +92,26 @@ def test_phase_attn_mlx_gpu_cache_compression_and_shapes() -> None:
         rep = cache.memory_report()
         assert rep["compression_ratio"] >= min_ratio, f"{preset} ratio too low: {rep}"
 
+    # Verify zero-barrier Metal Split-K fused decode matches exact unpacked SDPA (hd=128)
+    hd128 = 128
+    inv128 = mx.array(1.0 / (1000000.0 ** (np.arange(0, hd128, 2, dtype=np.float32) / hd128)), dtype=mx.float32)
+    wo128 = mx.ones((hd128,), dtype=mx.float32)
+    for preset in ("phase2", "phase1.5"):
+        c = PhaseAttnKVCache(0, inv128, wo128, preset=preset, sink_tokens=4, recent_window=16, fused_decode=False)
+        k_full, v_full = c.update_and_fetch(
+            mx.random.normal((1, 4, 256, hd128)).astype(mx.bfloat16),
+            mx.random.normal((1, 4, 256, hd128)).astype(mx.bfloat16),
+        )
+        q = mx.random.normal((1, 16, 1, hd128)).astype(mx.bfloat16)
+        scale = 128 ** -0.5
+        ref = mx.fast.scaled_dot_product_attention(q, k_full, v_full, scale=scale)
+        k_ex = mx.concatenate([c._sink_k, c._recent_k], axis=2)
+        v_ex = mx.concatenate([c._sink_v, c._recent_v], axis=2)
+        fused = c.fused_decode_sdpa(q, k_ex, v_ex, scale=scale)
+        mx.eval(ref, fused)
+        err = float(mx.max(mx.abs(ref.astype(mx.float32) - fused.astype(mx.float32))).item())
+        assert err < 5e-3, f"Fused Metal PhaseAttn parity error too high ({preset}): {err}"
+
 
 def test_ple_zipfian_hot_row_lru_cache_bit_exact(tmp_path: Path) -> None:
     class MockNGram:
