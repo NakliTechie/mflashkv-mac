@@ -223,7 +223,7 @@ def run_parity_check(
                     "p1_prefetches_issued": session.lookahead.metrics.prefetches_issued,
                     "observed_not_a_benchmark": {
                         "prefill_tok_s": round(len(prompt_ids) / max(prefill_s, 1e-6), 2),
-                        "decode_tok_s": round(len(gen_ssd) / max(decode_s, 1e-6), 2),
+                        "decode_tok_s": round(max(0, len(gen_ssd) - 1) / max(decode_s, 1e-6), 2),
                         "peak_mlx_memory_mb": peak_mb,
                     },
                     "io_stats": {

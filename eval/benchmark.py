@@ -267,7 +267,7 @@ def run_benchmark(
                         entry["in_mem_kv_baseline"] = {
                             "ttft_s": round(ref_ttft_s, 2),
                             "prefill_tok_s": round(len(prompt_ids) / max(ref_ttft_s, 1e-6), 2),
-                            "decode_tok_s": round(len(gen_ref) / max(ref_dec_s, 1e-6), 2),
+                            "decode_tok_s": round(max(0, len(gen_ref) - 1) / max(ref_dec_s, 1e-6), 2),
                             "peak_mlx_mb": ref_peak_mb,
                             "greedy_match": f"{sum(a==b for a,b in zip(gen_ssd[:min_l], gen_ref[:min_l]))}/{min_l}",
                             "passed": case["expected"] in tokenizer.decode(gen_ref),
